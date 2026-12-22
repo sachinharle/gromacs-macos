@@ -1,0 +1,645 @@
+From 60094eb2ceb5d71715c1ad1741e49d9b77b4dc5d Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:34 +0530
+Subject: [PATCH 11/11] fft: pair real lines and specialize the Metal FFT
+ passes
+
+The z pass of the real-to-complex FFT now transforms two real lines as
+one complex line and separates the two spectra with the conjugate-
+symmetry identities; the complex-to-real pass builds two Hermitian
+spectra into one complex line the same way. That halves the z-pass work
+(72 us to 40 us at 84^3 on an M4 Pro).
+
+Each pass gets its own pipeline, with the line length, radices, mode,
+direction and strides as function constants, so the Stockham stages
+unroll. Threadgroups hold 1024 complex elements (16 KiB in two ping-pong
+buffers, sized at run time), one thread per radix-4 butterfly; the
+passes are bandwidth-bound and this was 10-20% faster than 256.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/fft/gpu_3dfft_metal.cpp           | 108 +++----
+ src/gromacs/fft/gpu_3dfft_metal_kernels.metal | 291 ++++++++++++------
+ 2 files changed, 257 insertions(+), 142 deletions(-)
+
+diff --git a/src/gromacs/fft/gpu_3dfft_metal.cpp b/src/gromacs/fft/gpu_3dfft_metal.cpp
+index 907fdfe..ec3fab1 100644
+--- a/src/gromacs/fft/gpu_3dfft_metal.cpp
++++ b/src/gromacs/fft/gpu_3dfft_metal.cpp
+@@ -7,9 +7,10 @@
+  *  \brief Implements the GPU 3D FFT routines for the Metal backend.
+  *
+  *  The real-to-complex transform is three passes of batched 1D FFTs
+- *  (z: real to complex; then y and x: complex to complex), encoded as one
+- *  command buffer; the complex-to-real transform runs them in reverse. The
+- *  kernels are in gpu_3dfft_metal_kernels.metal.
++ *  (z: real to complex, two real lines per complex transform; then y and x:
++ *  complex to complex), encoded as one command buffer; the complex-to-real
++ *  transform runs them in reverse. The kernels are in
++ *  gpu_3dfft_metal_kernels.metal.
+  *
+  *  \ingroup module_fft
+  */
+@@ -28,6 +29,7 @@
+ 
+ #include "gromacs/gpu_utils/device_stream.h"
+ #include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/gpu_utils/metalutils.h"
+ #include "gromacs/utility/arrayref.h"
+ #include "gromacs/utility/exceptions.h"
+ #include "gromacs/utility/gmxassert.h"
+@@ -41,27 +43,23 @@ namespace gmx
+ namespace
+ {
+ 
+-constexpr int c_maxLineLength = 1024; //!< must match the kernel
+-constexpr int c_maxRadices    = 16;   //!< must match the kernel
++constexpr int c_maxLineLength = 1024; //!< two lines of this length fill 16 KiB of threadgroup memory
++constexpr int c_maxRadices    = 8;    //!< must match the kernel
+ constexpr int c_maxThreads    = 256;
++/* Complex elements one threadgroup transforms (16 KiB of threadgroup memory
++ * for the two ping-pong buffers). The passes are limited by memory bandwidth;
++ * at 84^3, groups of 1024 elements were 10-20% faster than groups of 256. */
++constexpr int c_elementsPerGroup = 1024;
+ 
+-//! Must match FftLinePass in gpu_3dfft_metal_kernels.metal.
++//! The run-time part of a pass; must match FftLinePass in gpu_3dfft_metal_kernels.metal.
+ struct FftLinePass
+ {
+-    int n;
+-    int mode;
+-    int inverse;
+     int numLines;
+-    int linesPerGroup;
+-    int lineCount1;
+-    int inElementStride;
++    int numDataLines;
+     int inStride0;
+     int inStride1;
+-    int outElementStride;
+     int outStride0;
+     int outStride1;
+-    int numRadices;
+-    int radices[c_maxRadices];
+ };
+ 
+ enum FftLineMode : int
+@@ -71,17 +69,11 @@ enum FftLineMode : int
+     ComplexToReal    = 2,
+ };
+ 
+-//! The kernel pipeline is shared by all FFT setups (there is one Metal device).
+-void* fftPipeline()
++//! The FFT kernels, compiled once; each pass has its own specialized pipeline.
++metal::KernelLibrary& fftLibrary()
+ {
+-    static void*          pipeline = nullptr;
+-    static std::once_flag once;
+-    std::call_once(once, [] {
+-        void* library = metal::compileLibrary(c_gpu3dfftMetalKernelSource);
+-        pipeline      = metal::makePipeline(library, "fftLinesKernel", nullptr, 0, 32, c_maxThreads);
+-        metal::releaseObject(library);
+-    });
+-    return pipeline;
++    static metal::KernelLibrary s_library(c_gpu3dfftMetalKernelSource);
++    return s_library;
+ }
+ 
+ //! Splits \p n into the radices of a Stockham FFT; returns false when a prime factor is too large.
+@@ -115,11 +107,13 @@ int roundUp(int value, int multiple)
+ struct LinePassLaunch
+ {
+     FftLinePass pass;
++    void*       pipeline;
+     void*       in;
+     void*       out;
+     void*       twiddles;
+     size_t      numGroups;
+     size_t      threadsPerGroup;
++    size_t      threadgroupMemory;
+ };
+ 
+ class Gpu3dFft::ImplMetal::Impl
+@@ -139,7 +133,6 @@ private:
+     LinePassLaunch makePass(int dim, int mode, bool inverse, int numLines, int lineCount1, int inElementStride, int inStride0, int inStride1, int outElementStride, int outStride0, int outStride1, void* in, void* out) const;
+ 
+     const DeviceStream&       stream_;
+-    void*                     pipeline_;
+     std::array<int, DIM>      n_;
+     std::array<void*, DIM>    twiddles_ = { nullptr, nullptr, nullptr };
+     std::array<LinePassLaunch, DIM> forward_;
+@@ -152,7 +145,7 @@ Gpu3dFft::ImplMetal::Impl::Impl(const DeviceStream& pmeStream,
+                                 const ivec          complexGridSizePadded,
+                                 void*               realGrid,
+                                 void*               complexGrid) :
+-    stream_(pmeStream), pipeline_(fftPipeline())
++    stream_(pmeStream)
+ {
+     for (int d = 0; d < DIM; d++)
+     {
+@@ -186,7 +179,7 @@ Gpu3dFft::ImplMetal::Impl::Impl(const DeviceStream& pmeStream,
+     for (bool inverse : { false, true })
+     {
+         auto& passes = inverse ? backward_ : forward_;
+-        // z lines, indexed (x, y)
++        // z lines, indexed (x, y); the real lines go in pairs, one complex transform per pair
+         passes[ZZ] = inverse ? makePass(ZZ, ComplexToReal, true, nx * ny, ny, 1, csx, csy, 1, rsx, rsy, complexGrid, realGrid)
+                              : makePass(ZZ, RealToComplex, false, nx * ny, ny, 1, rsx, rsy, 1, csx, csy, realGrid, complexGrid);
+         // y lines, indexed (x, z)
+@@ -212,35 +205,45 @@ LinePassLaunch Gpu3dFft::ImplMetal::Impl::makePass(int   dim,
+ {
+     LinePassLaunch launch{};
+     FftLinePass&   p = launch.pass;
+-    p.n              = n_[dim];
+-    p.mode           = mode;
+-    p.inverse        = inverse ? 1 : 0;
+-    p.numLines       = numLines;
+-    p.linesPerGroup  = std::max(1, c_maxLineLength / p.n);
+-    p.lineCount1     = lineCount1;
+-    p.inElementStride  = inElementStride;
+-    p.inStride0        = inStride0;
+-    p.inStride1        = inStride1;
+-    p.outElementStride = outElementStride;
+-    p.outStride0       = outStride0;
+-    p.outStride1       = outStride1;
++    const int      n = n_[dim];
++    p.numDataLines   = numLines;
++    p.numLines       = (mode == ComplexToComplex) ? numLines : (numLines + 1) / 2;
++    p.inStride0      = inStride0;
++    p.inStride1      = inStride1;
++    p.outStride0     = outStride0;
++    p.outStride1     = outStride1;
++
++    const int linesPerGroup = std::clamp(c_elementsPerGroup / n, 1, p.numLines);
++    // About one thread per radix-4 butterfly; the kernel loops over the rest
++    const int threadsPerGroup = std::clamp(roundUp(linesPerGroup * n / 4, 32), 32, c_maxThreads);
+ 
+     std::vector<int> radices;
+-    if (factorize(p.n, &radices))
++    if (!factorize(n, &radices))
+     {
+-        p.numRadices = static_cast<int>(radices.size());
+-        std::copy(radices.begin(), radices.end(), p.radices);
++        radices.clear(); // direct DFT
+     }
+-    else
++    std::vector<metal::FunctionConstant> constants = {
++        { 0, false, n },
++        { 1, false, static_cast<int>(radices.size()) },
++    };
++    for (int s = 0; s < c_maxRadices; s++)
+     {
+-        p.numRadices = 0; // direct DFT
++        constants.push_back({ 2 + s, false, s < static_cast<int>(radices.size()) ? radices[s] : 0 });
+     }
+-
+-    launch.in              = in;
+-    launch.out             = out;
+-    launch.twiddles        = twiddles_[dim];
+-    launch.numGroups       = (numLines + p.linesPerGroup - 1) / p.linesPerGroup;
+-    launch.threadsPerGroup = std::clamp(roundUp(p.linesPerGroup * p.n / 2, 32), 32, c_maxThreads);
++    constants.push_back({ 10, false, linesPerGroup });
++    constants.push_back({ 11, false, lineCount1 });
++    constants.push_back({ 12, false, mode });
++    constants.push_back({ 13, true, inverse ? 1 : 0 });
++    constants.push_back({ 14, false, inElementStride });
++    constants.push_back({ 15, false, outElementStride });
++
++    launch.pipeline          = fftLibrary().pipeline("fftLinesKernel", constants, threadsPerGroup);
++    launch.in                = in;
++    launch.out               = out;
++    launch.twiddles          = twiddles_[dim];
++    launch.numGroups         = (p.numLines + linesPerGroup - 1) / linesPerGroup;
++    launch.threadsPerGroup   = threadsPerGroup;
++    launch.threadgroupMemory = 2 * sizeof(float) * 2 * linesPerGroup * n;
+     return launch;
+ }
+ 
+@@ -273,11 +276,12 @@ void Gpu3dFft::ImplMetal::Impl::perform(gmx_fft_direction dir, CommandEvent* tim
+         args[i][1].buffer            = launch.in;
+         args[i][2].buffer            = launch.out;
+         args[i][3].buffer            = launch.twiddles;
+-        dispatches[i].pipeline       = pipeline_;
++        dispatches[i].pipeline       = launch.pipeline;
+         dispatches[i].args           = args[i].data();
+         dispatches[i].numArgs        = 4;
+         dispatches[i].groups[0]      = launch.numGroups;
+         dispatches[i].threads[0]     = launch.threadsPerGroup;
++        dispatches[i].threadgroupMemory = launch.threadgroupMemory;
+     }
+     metal::dispatchSequence(stream_.stream(), dispatches.data(), DIM, timingEvent);
+ }
+diff --git a/src/gromacs/fft/gpu_3dfft_metal_kernels.metal b/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+index fd50ee7..ea6575f 100644
+--- a/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
++++ b/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+@@ -9,46 +9,83 @@
+  *
+  *  A 3D real-to-complex FFT is three dispatches of fftLinesKernel: R2C along
+  *  z, then C2C along y and x (and the reverse for complex-to-real). Each
+- *  threadgroup loads whole lines into threadgroup memory, transforms them with
+- *  a mixed-radix Stockham algorithm (radices 2, 3, 4, 5, 7, 11 and 13; lengths
+- *  with other prime factors use a direct DFT of the whole line) and writes
+- *  them back.
+- *  Transforms are unnormalized, as with cuFFT and FFTW.
++ *  threadgroup loads a few whole lines into threadgroup memory, transforms them
++ *  with a mixed-radix Stockham algorithm (radices 2, 3, 4, 5, 7, 11 and 13;
++ *  lengths with other prime factors use a direct DFT of the whole line) and
++ *  writes them back.
++ *
++ *  The real z lines are transformed in pairs: real line 2c is the real part and
++ *  real line 2c+1 the imaginary part of complex line c, and Hermitian symmetry
++ *  separates their spectra (and combines them for the inverse). This halves
++ *  the work of the z pass.
++ *
++ *  Each pass has its own pipeline: the line length, its radices, the line
++ *  layout and the direction are function constants, so that the index
++ *  arithmetic needs no integer division and the stages unroll.
++ *
++ *  Threadgroup memory is sized by the host for the lines one threadgroup
++ *  handles (two ping-pong buffers of linesPerGroup * n elements), so that
++ *  several threadgroups fit on a GPU core. Twiddle factors come from a table
++ *  exp(-2 pi i k / n), k < n, computed in double precision on the host and
++ *  read through the cache.
+  *
+- *  Twiddle factors come from a table exp(-2 pi i k / n), k < n, computed in
+- *  double precision on the host.
++ *  Transforms are unnormalized, as with cuFFT and FFTW.
+  */
+ 
+ #include <metal_stdlib>
+ using namespace metal;
+ 
+-constant int c_maxLineLength = 1024; //!< elements of all lines in a threadgroup
+-constant int c_maxRadices    = 16;
++constant int c_maxRadices = 8;
++
++// Per-pass function constants (see makePass() in gpu_3dfft_metal.cpp)
++constant int  fc_n                [[function_constant(0)]];  //!< transform length
++constant int  fc_numRadices       [[function_constant(1)]];  //!< 0: direct DFT
++constant int  fc_radix0           [[function_constant(2)]];
++constant int  fc_radix1           [[function_constant(3)]];
++constant int  fc_radix2           [[function_constant(4)]];
++constant int  fc_radix3           [[function_constant(5)]];
++constant int  fc_radix4           [[function_constant(6)]];
++constant int  fc_radix5           [[function_constant(7)]];
++constant int  fc_radix6           [[function_constant(8)]];
++constant int  fc_radix7           [[function_constant(9)]];
++constant int  fc_linesPerGroup    [[function_constant(10)]];
++constant int  fc_lineCount1       [[function_constant(11)]]; //!< grid line index l = l0 * lineCount1 + l1
++constant int  fc_mode             [[function_constant(12)]]; //!< FftLineMode
++constant bool fc_inverse          [[function_constant(13)]];
++constant int  fc_inElementStride  [[function_constant(14)]];
++constant int  fc_outElementStride [[function_constant(15)]];
++
++static inline int radixOfStage(int s)
++{
++    switch (s)
++    {
++        case 0: return fc_radix0;
++        case 1: return fc_radix1;
++        case 2: return fc_radix2;
++        case 3: return fc_radix3;
++        case 4: return fc_radix4;
++        case 5: return fc_radix5;
++        case 6: return fc_radix6;
++        default: return fc_radix7;
++    }
++}
+ 
+ enum FftLineMode : int
+ {
+     ComplexToComplex = 0,
+-    RealToComplex    = 1, //!< real input lines of length n, first n/2+1 outputs stored
+-    ComplexToReal    = 2, //!< n/2+1 Hermitian inputs, real outputs
++    RealToComplex    = 1, //!< pairs of real input lines of length n, first n/2+1 outputs stored
++    ComplexToReal    = 2, //!< pairs of n/2+1 Hermitian input lines, real outputs
+ };
+ 
+-//! One pass over all lines along one dimension; must match FftLinePass in gpu_3dfft_metal.cpp.
++//! The run-time part of a pass; must match FftLinePass in gpu_3dfft_metal.cpp.
+ struct FftLinePass
+ {
+-    int n;             //!< transform length
+-    int mode;          //!< FftLineMode
+-    int inverse;       //!< 0: exp(-i...), 1: exp(+i...)
+-    int numLines;      //!< total number of lines
+-    int linesPerGroup; //!< lines handled by one threadgroup
+-    int lineCount1;    //!< line index l = l0 * lineCount1 + l1
+-    int inElementStride;
++    int numLines;     //!< complex lines transformed (pairs of real lines for R2C and C2R)
++    int numDataLines; //!< lines of the grid: numLines, or the number of real lines
+     int inStride0;
+     int inStride1;
+-    int outElementStride;
+     int outStride0;
+     int outStride1;
+-    int numRadices; //!< 0: direct DFT
+-    int radices[c_maxRadices];
+ };
+ 
+ static inline float2 cmul(float2 a, float2 b)
+@@ -56,22 +93,39 @@ static inline float2 cmul(float2 a, float2 b)
+     return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+ }
+ 
++//! Twiddle exp(-+2 pi i k / n), conjugated for the inverse transform.
++static inline float2 twiddle(device const float2* gm_tw, int k, float twSign)
++{
++    const float2 w = gm_tw[k];
++    return float2(w.x, twSign * w.y);
++}
++
++static inline int dataLineBase(constant FftLinePass& pass, int l, bool input)
++{
++    const int l0 = l / fc_lineCount1;
++    const int l1 = l - l0 * fc_lineCount1;
++    return input ? l0 * pass.inStride0 + l1 * pass.inStride1 : l0 * pass.outStride0 + l1 * pass.outStride1;
++}
++
+ /*! \brief One Stockham stage with radix R over all lines of the threadgroup.
+  *
+  * R is a template parameter so that the per-thread arrays stay in registers.
+- * sm_tw holds exp(-+2 pi i k / n); twStep = n / (Ns * R).
++ * twStep = n / (Ns * R).
+  */
+ template<int R>
+ static inline void stockhamStage(threadgroup const float2* src,
+                                  threadgroup float2*       dst,
+-                                 threadgroup const float2* sm_tw,
+-                                 int                       n,
+-                                 int                       Ns,
++                                 device const float2*      gm_tw,
++                                 float                     twSign,
++                                 const int                 n,
++                                 const int                 Ns,
+                                  int                       numLines,
+                                  bool                      inverse,
+                                  uint                      tid,
+                                  uint                      tgSize)
+ {
++    // n and Ns are compile-time constants once inlined and unrolled, so the
++    // divisions below are multiplies and shifts.
+     const int nOverR = n / R;
+     const int twStep = n / (Ns * R);
+     for (int w = tid; w < numLines * nOverR; w += tgSize)
+@@ -92,7 +146,7 @@ static inline void stockhamStage(threadgroup const float2* src,
+ #pragma unroll
+             for (int r = 1; r < R; r++)
+             {
+-                v[r] = cmul(v[r], sm_tw[jNs * r * twStep]);
++                v[r] = cmul(v[r], twiddle(gm_tw, jNs * r * twStep, twSign));
+             }
+         }
+ 
+@@ -118,7 +172,13 @@ static inline void stockhamStage(threadgroup const float2* src,
+         }
+         else
+         {
+-            // Direct DFT of size R: exp(-+2 pi i r k / R) = sm_tw[((r k) mod R) * nOverR]
++            // Direct DFT of size R: exp(-+2 pi i r k / R) = twiddle(((r k) mod R) * nOverR)
++            float2 w[R];
++#pragma unroll
++            for (int r = 1; r < R; r++)
++            {
++                w[r] = twiddle(gm_tw, r * nOverR, twSign);
++            }
+ #pragma unroll
+             for (int k = 0; k < R; k++)
+             {
+@@ -126,7 +186,8 @@ static inline void stockhamStage(threadgroup const float2* src,
+ #pragma unroll
+                 for (int r = 1; r < R; r++)
+                 {
+-                    acc += cmul(v[r], sm_tw[((r * k) % R) * nOverR]);
++                    const int rk = (r * k) % R;
++                    acc += (rk == 0) ? v[r] : cmul(v[r], w[rk]);
+                 }
+                 dst[outBase + k * Ns] = acc;
+             }
+@@ -138,69 +199,83 @@ kernel void fftLinesKernel(constant FftLinePass& pass        [[buffer(0)]],
+                            device const float*   gm_in       [[buffer(1)]],
+                            device float*         gm_out      [[buffer(2)]],
+                            device const float2*  gm_twiddles [[buffer(3)]],
++                           threadgroup float2*   sm          [[threadgroup(0)]],
+                            uint tid      [[thread_index_in_threadgroup]],
+                            uint tgSize   [[threads_per_threadgroup]],
+                            uint groupIdx [[threadgroup_position_in_grid]])
+ {
+-    threadgroup float2 sm_a[c_maxLineLength];
+-    threadgroup float2 sm_b[c_maxLineLength];
+-    threadgroup float2 sm_tw[c_maxLineLength];
+-
+-    const int n         = pass.n;
+-    const int firstLine = groupIdx * pass.linesPerGroup;
+-    const int numLines  = min(pass.linesPerGroup, pass.numLines - firstLine);
+-    const int numElems  = numLines * n;
+-    const float twSign  = pass.inverse ? -1.0F : 1.0F; // conjugate the table for the inverse
++    const int   n         = fc_n;
++    const int   firstLine = groupIdx * fc_linesPerGroup;
++    const int   numLines  = min(fc_linesPerGroup, pass.numLines - firstLine);
++    const int   numElems  = numLines * n;
++    const float twSign    = fc_inverse ? -1.0F : 1.0F; // conjugate the table for the inverse
++    const bool  paired    = (fc_mode != ComplexToComplex);
+ 
+-    for (int k = tid; k < n; k += tgSize)
+-    {
+-        const float2 w = gm_twiddles[k];
+-        sm_tw[k]       = float2(w.x, twSign * w.y);
+-    }
++    threadgroup float2* src = sm;
++    threadgroup float2* dst = sm + fc_linesPerGroup * n;
+ 
+     // Load. Consecutive threads walk along a line when its elements are
+     // contiguous, and across lines otherwise, so global accesses coalesce.
+-    const bool loadAlongLine = (pass.inElementStride == 1);
+-    const int  numIn         = (pass.mode == ComplexToReal) ? (n / 2 + 1) : n;
+-    for (int e = tid; e < numLines * numIn; e += tgSize)
++    const bool loadAlongLine = (fc_inElementStride == 1);
++    for (int e = tid; e < numElems; e += tgSize)
+     {
+-        const int line = loadAlongLine ? e / numIn : e % numLines;
+-        const int idx  = loadAlongLine ? e % numIn : e / numLines;
+-        const int l    = firstLine + line;
+-        const int base = (l / pass.lineCount1) * pass.inStride0 + (l % pass.lineCount1) * pass.inStride1;
+-        const int at   = base + idx * pass.inElementStride;
+-        if (pass.mode == RealToComplex)
++        const int line = loadAlongLine ? e / n : e % numLines;
++        const int idx  = loadAlongLine ? e % n : e / numLines;
++        const int c    = firstLine + line;
++        float2    v;
++        if (!paired)
+         {
+-            sm_a[line * n + idx] = float2(gm_in[at], 0.0F);
++            const int at = dataLineBase(pass, c, true) + idx * fc_inElementStride;
++            v            = float2(gm_in[2 * at], gm_in[2 * at + 1]);
+         }
+         else
+         {
+-            const float2 v       = float2(gm_in[2 * at], gm_in[2 * at + 1]);
+-            sm_a[line * n + idx] = v;
+-            if (pass.mode == ComplexToReal && idx > 0 && (n - idx) > idx)
++            const int  l0   = 2 * c;
++            const bool has1 = (l0 + 1 < pass.numDataLines);
++            if (fc_mode == RealToComplex)
++            {
++                // z = a + i b
++                const float a = gm_in[dataLineBase(pass, l0, true) + idx * fc_inElementStride];
++                const float b = has1 ? gm_in[dataLineBase(pass, l0 + 1, true) + idx * fc_inElementStride] : 0.0F;
++                v             = float2(a, b);
++            }
++            else
+             {
+-                // Hermitian symmetry gives the other half of the line.
+-                sm_a[line * n + (n - idx)] = float2(v.x, -v.y);
++                // Z[k] = A[k] + i B[k], with A and B completed by Hermitian symmetry
++                const bool   upper = idx > n / 2;
++                const int    k     = upper ? n - idx : idx;
++                const int    atA   = dataLineBase(pass, l0, true) + k * fc_inElementStride;
++                float2       a     = float2(gm_in[2 * atA], gm_in[2 * atA + 1]);
++                float2       b     = 0.0F;
++                if (has1)
++                {
++                    const int atB = dataLineBase(pass, l0 + 1, true) + k * fc_inElementStride;
++                    b             = float2(gm_in[2 * atB], gm_in[2 * atB + 1]);
++                }
++                if (upper)
++                {
++                    a.y = -a.y;
++                    b.y = -b.y;
++                }
++                v = float2(a.x - b.y, a.y + b.x);
+             }
+         }
++        src[line * n + idx] = v;
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    threadgroup float2* src = sm_a;
+-    threadgroup float2* dst = sm_b;
+-
+-    if (pass.numRadices == 0)
++    if (fc_numRadices == 0)
+     {
+         // Direct DFT, for line lengths with a large prime factor.
+         for (int e = tid; e < numElems; e += tgSize)
+         {
+-            const int line = e / n;
+-            const int k    = e % n;
+-            float2    acc  = float2(0.0F);
++            const int line    = e / n;
++            const int k       = e % n;
++            float2    acc     = float2(0.0F);
+             int       twIndex = 0;
+             for (int j = 0; j < n; j++)
+             {
+-                acc += cmul(src[line * n + j], sm_tw[twIndex]);
++                acc += cmul(src[line * n + j], twiddle(gm_twiddles, twIndex, twSign));
+                 twIndex += k;
+                 if (twIndex >= n)
+                 {
+@@ -219,19 +294,24 @@ kernel void fftLinesKernel(constant FftLinePass& pass        [[buffer(0)]],
+         // Stockham autosort: after the stage with radix R, Ns (the product of
+         // the radices done so far) has grown by R; the output is in natural order.
+         int Ns = 1;
+-        for (int s = 0; s < pass.numRadices; s++)
++#pragma unroll
++        for (int s = 0; s < c_maxRadices; s++)
+         {
+-            const int  R       = pass.radices[s];
+-            const bool inverse = pass.inverse != 0;
++            if (s >= fc_numRadices)
++            {
++                break;
++            }
++            const int  R       = radixOfStage(s);
++            const bool inverse = fc_inverse;
+             switch (R)
+             {
+-                case 2: stockhamStage<2>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
+-                case 3: stockhamStage<3>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
+-                case 4: stockhamStage<4>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
+-                case 5: stockhamStage<5>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
+-                case 7: stockhamStage<7>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
+-                case 11: stockhamStage<11>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
+-                default: stockhamStage<13>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 2: stockhamStage<2>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 3: stockhamStage<3>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 4: stockhamStage<4>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 5: stockhamStage<5>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 7: stockhamStage<7>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 11: stockhamStage<11>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
++                default: stockhamStage<13>(src, dst, gm_twiddles, twSign, n, Ns, numLines, inverse, tid, tgSize); break;
+             }
+             threadgroup_barrier(mem_flags::mem_threadgroup);
+             threadgroup float2* t = src;
+@@ -242,24 +322,55 @@ kernel void fftLinesKernel(constant FftLinePass& pass        [[buffer(0)]],
+     }
+ 
+     // Store
+-    const bool storeAlongLine = (pass.outElementStride == 1);
+-    const int  numOut         = (pass.mode == RealToComplex) ? (n / 2 + 1) : n;
+-    for (int e = tid; e < numLines * numOut; e += tgSize)
++    const bool storeAlongLine = (fc_outElementStride == 1);
++    if (!paired)
+     {
+-        const int line = storeAlongLine ? e / numOut : e % numLines;
+-        const int idx  = storeAlongLine ? e % numOut : e / numLines;
+-        const int l    = firstLine + line;
+-        const int base = (l / pass.lineCount1) * pass.outStride0 + (l % pass.lineCount1) * pass.outStride1;
+-        const int at   = base + idx * pass.outElementStride;
+-        const float2 v = src[line * n + idx];
+-        if (pass.mode == ComplexToReal)
+-        {
+-            gm_out[at] = v.x;
+-        }
+-        else
++        for (int e = tid; e < numElems; e += tgSize)
+         {
++            const int    line = storeAlongLine ? e / n : e % numLines;
++            const int    idx  = storeAlongLine ? e % n : e / numLines;
++            const int    at   = dataLineBase(pass, firstLine + line, false) + idx * fc_outElementStride;
++            const float2 v    = src[line * n + idx];
+             gm_out[2 * at]     = v.x;
+             gm_out[2 * at + 1] = v.y;
+         }
+     }
++    else if (fc_mode == RealToComplex)
++    {
++        // A[k] = (Z[k] + conj(Z[n-k])) / 2, B[k] = (Z[k] - conj(Z[n-k])) / 2i, k <= n/2
++        const int numOut = n / 2 + 1;
++        for (int e = tid; e < numLines * numOut; e += tgSize)
++        {
++            const int    line = e / numOut;
++            const int    k    = e % numOut;
++            const float2 z    = src[line * n + k];
++            const float2 zr   = src[line * n + (k == 0 ? 0 : n - k)];
++            const int    l0   = 2 * (firstLine + line);
++            const int    atA  = dataLineBase(pass, l0, false) + k * fc_outElementStride;
++            gm_out[2 * atA]     = 0.5F * (z.x + zr.x);
++            gm_out[2 * atA + 1] = 0.5F * (z.y - zr.y);
++            if (l0 + 1 < pass.numDataLines)
++            {
++                const int atB       = dataLineBase(pass, l0 + 1, false) + k * fc_outElementStride;
++                gm_out[2 * atB]     = 0.5F * (z.y + zr.y);
++                gm_out[2 * atB + 1] = -0.5F * (z.x - zr.x);
++            }
++        }
++    }
++    else
++    {
++        // The real part is real line 2c, the imaginary part real line 2c+1.
++        for (int e = tid; e < numElems; e += tgSize)
++        {
++            const int    line = e / n;
++            const int    idx  = e % n;
++            const float2 v    = src[line * n + idx];
++            const int    l0   = 2 * (firstLine + line);
++            gm_out[dataLineBase(pass, l0, false) + idx * fc_outElementStride] = v.x;
++            if (l0 + 1 < pass.numDataLines)
++            {
++                gm_out[dataLineBase(pass, l0 + 1, false) + idx * fc_outElementStride] = v.y;
++            }
++        }
++    }
+ }

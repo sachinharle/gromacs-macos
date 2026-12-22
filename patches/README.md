@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 4)
+## Current series: the Metal GPU backend (phase 5)
 
 | Patch | Contents |
 |---|---|
@@ -28,6 +28,8 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0007` | `gpu_utils/`: `gmx::metal::KernelLibrary`, a per-source cache of compiled Metal pipelines |
 | `0008` | `mdlib/`, `nbnxm/`: leap-frog, LINCS, SETTLE, coordinate scaling and force reduction kernels; the x-to-xq buffer op; `BufferOps` and `Update` capabilities |
 | `0009` | `listed_forces/`: the MSL bonded kernel and its launcher; `Bonded` capability |
+| `0010` | `gpu_utils/`: one Metal command queue for all streams (`GMX_METAL_MULTI_QUEUE` for one per stream); the `GMX_METAL_TRACE` command-buffer trace; run-time threadgroup memory for dispatches |
+| `0011` | `fft/`: paired real lines in the real-to-complex and complex-to-real passes; one specialized pipeline per pass |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.

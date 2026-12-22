@@ -31,6 +31,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 2 | `GMX_GPU=Metal` in CMake; `DeviceContext`, `DeviceStream`, `DeviceBuffer`, `GpuEventSynchronizer` implementations in `src/gromacs/gpu_utils/`; hook the kernels into `nbnxm/metal/` | `patches/` | **done**: `mdrun -nb gpu` runs short-range non-bonded on the GPU |
 | 3 | PME on the GPU: spline/spread, solve and gather kernels, and a 3D FFT | `patches/` | **done**: `mdrun -pme gpu` runs all of PME on the GPU, with a built-in Metal FFT instead of VkFFT |
 | 4 | GPU update and constraints (LINCS/SETTLE), bonded interactions, GPU-resident steps | `patches/` | **done**: `mdrun -update gpu` keeps the state on the GPU between search steps; `-bonded gpu` runs every bonded type the GPU path supports |
+| 5 | GPU performance: profile the step, remove scheduling bubbles, faster FFT | `patches/` | **done**: one command queue for all streams and a paired real-to-complex FFT; 16% faster at 97k atoms, 42% at 12k |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -439,3 +440,110 @@ CPU cores or with many bonded interactions per atom.
   PME–PP communication. Like OpenCL, the Metal backend runs one rank per GPU.
 - Free-energy perturbation of bonded interactions stays on the CPU, as on
   other GPUs.
+
+## Phase 5 details
+
+Phase 5 is about speed: no new features. Patches `0010` and `0011`.
+
+**Profiling.** `GMX_METAL_TRACE=<file>` writes a trace at exit. It has one line per
+command buffer: the queue, the kernel names (or copy, clear, marker,
+wait), when the CPU committed it, and when the GPU started and finished
+it. It also records host waits. With everything on the GPU at 97k atoms
+(`-nb gpu -pme gpu -update gpu`), a phase-4 step took 1.92 ms. Of that,
+about 400 µs (21%) the GPU did nothing. Each cross-stream wait between
+the local non-bonded, PME and update queues is a shared-event signal and
+wait. On the M4 Pro each pair left a 30–60 µs gap.
+
+**One command queue.** All GROMACS device streams now share one
+`MTLCommandQueue` (set `GMX_METAL_MULTI_QUEUE` to get one per stream back).
+On one queue, Metal's hazard tracking orders command buffers that use the
+same buffers and still runs independent ones at the same time: the
+non-bonded kernel and the PME FFTs overlap in the trace. The markers and
+waits GROMACS records are then already satisfied. GPU idle time per step
+fell from about 400 µs to about 130 µs.
+
+**FFT.** The z pass of the real-to-complex FFT now transforms two real
+lines as one complex line, and separates the two spectra with the
+conjugate-symmetry identities. The complex-to-real pass does the same in
+reverse. Each pass has its own pipeline, with the line length, radices,
+mode, direction and strides as function constants, so the Stockham stages
+unroll. A threadgroup transforms 1024 complex elements: 16 KiB of
+threadgroup memory, sized at dispatch. The passes are limited by memory
+bandwidth (about 120 GB/s each). At 84³:
+
+| Pass | Phase 4 | Phase 5 |
+|---|---|---|
+| z (real ↔ complex) | 72 µs | 40 µs |
+| y | 47 µs | 44 µs |
+| x | 46 µs | 43 µs |
+
+PME runs alongside the non-bonded kernel, so the faster FFT shows little
+in ns/day at this size. It helps more when PME is the longer of the two.
+
+**Where a 97k-atom step goes now** (about 1.44 ms on the GPU, median step):
+
+- The non-bonded kernel: about 850–990 µs, overlapping spread, FFT and solve (about 510 µs).
+- Then gather (80 µs).
+- Then a serial tail: force reduction, leap-frog, SETTLE and x-to-xq (about 90 µs).
+
+Every tenth step and the step before it (T-coupling, and the leap-frog
+half-step kinetic energy) copies the velocities to the host. The CPU
+then computes the kinetic energy before it launches the next step. Those
+steps take about 1.85 ms, and they raise the mean step to about 1.6 ms.
+`KMP_BLOCKTIME=infinite` keeps the OpenMP threads spinning between steps.
+This halves the kinetic-energy time (140 → 65 µs) and gains about 1%,
+but it keeps every OpenMP thread busy, so it is not the default.
+
+**Non-bonded kernel.** The kernel is unchanged. To see where its 860 µs go,
+variants with parts switched off were timed back to back. They were run
+only as repeats into a scratch force buffer, so the simulation itself
+stayed correct:
+
+| Variant | Time |
+|---|---|
+| Full kernel | 857 µs |
+| No j-force reduction and atomics | 754 µs |
+| No i-force atomics | 847 µs |
+| No Ewald correction | 766 µs |
+| No pair math (loads, masks, distance test only) | 537 µs |
+| Loop skeleton only | 213 µs |
+
+The pair math is the largest part, then the j-force reduction and the
+Ewald correction. None of these attempts helped, so the kernel stays as
+it was:
+
+- a CUDA-style transposing j-force reduction (same speed);
+- unrolling the i-cluster loop (same speed);
+- tabulated Ewald instead of analytical (3% slower);
+- launching PME before the non-bonded kernel (10% slower per step).
+
+**Validation.** `scripts/validate-metal.sh` passes. Its step-0 pressure
+checks for non-bonded and PME now use `-update cpu`. Since phase 4 the
+update runs on the GPU by default, and with it the step-0 pressure of the
+12k water box differs from the CPU by 0.2–0.5 bar, against 0.03–0.08 bar
+with the CPU update. That difference comes from the GPU constraint
+virial, which the update section checks on its own (0.11–0.15 bar over
+20 steps). PME on the GPU with the new FFT: max relative ΔE_recip
+3.7e-6 to 5.6e-6, RMS relative ΔF 2.0e-6 to 2.2e-6, ΔP 0.04–0.08 bar.
+`fft-test` (17 tests, including odd grid sizes and odd line counts on
+the GPU) and the other unit tests listed above pass in a clean build of
+the series.
+
+**Performance.** All on the GPU (`-nb gpu -pme gpu -update gpu
+-notunepme`), 6 OpenMP threads. Phase 4 and phase 5 runs alternated in
+the same session (phase 4 = `GMX_METAL_MULTI_QUEUE=1`, which restores its
+queue layout), median of three:
+
+| System | Phase 4 | Phase 5 | Gain |
+|---|---|---|---|
+| SPC/E water, 12,165 atoms | 333 ns/day | 475 ns/day | 1.42× |
+| SPC/E water, 97,320 atoms | 92.3 ns/day | 106.7 ns/day | 1.16× |
+| Lysozyme in water, 101,925 atoms | 80.8 ns/day | 82.2 ns/day | 1.02× |
+
+The lysozyme system (bonded interactions on the CPU, LINCS, two
+T-coupling groups) gains little. It has not been profiled yet.
+
+These are 6-thread numbers on a busy machine, so they are not comparable
+with the 14-thread tables of earlier phases. Compare the columns within
+this table.
+
