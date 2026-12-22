@@ -1,0 +1,4 @@
+[submodule "gromacs"]
+	path = gromacs
+	url = https://github.com/gromacs/gromacs.git
+	shallow = true

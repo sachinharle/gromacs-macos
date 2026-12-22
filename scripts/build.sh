@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Configure, build and install GROMACS for macOS / Apple Silicon.
+#
+#   scripts/build.sh [--prefix DIR] [--jobs N] [--double] [--mpi] [--opencl] [--tests]
+#
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+PREFIX="$ROOT/install"
+JOBS="$(sysctl -n hw.ncpu)"
+VARIANT="mixed"
+EXTRA=()
+RUN_TESTS=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prefix) PREFIX="$2"; shift 2 ;;
+    --jobs)   JOBS="$2"; shift 2 ;;
+    --double) EXTRA+=(-DGMX_DOUBLE=ON); VARIANT="$VARIANT-double"; shift ;;
+    --mpi)    EXTRA+=(-DGMX_MPI=ON -DGMX_THREAD_MPI=OFF
+                      -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx); VARIANT="$VARIANT-mpi"; shift ;;
+    --opencl) EXTRA+=(-DGMX_GPU=OpenCL); VARIANT="$VARIANT-opencl"; shift ;;  # experimental on Apple GPUs
+    --tests)  RUN_TESTS=1; EXTRA+=(-DGMX_BUILD_UNITTESTS=ON -DBUILD_TESTING=ON); shift ;;
+    -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[[ -f "$ROOT/gromacs/CMakeLists.txt" ]] || { echo "Run scripts/bootstrap.sh first." >&2; exit 1; }
+
+BREW="$(brew --prefix)"
+OMP="$(brew --prefix libomp)"
+BUILD="$ROOT/build/gromacs-$VARIANT"
+
+# Apple clang supports OpenMP only through -Xpreprocessor plus Homebrew's libomp.
+cmake -G Ninja -S "$ROOT/gromacs" -B "$BUILD" \
+  -C "$ROOT/cmake/macos-arm64.cmake" \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DCMAKE_PREFIX_PATH="$BREW" \
+  -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I$OMP/include" \
+  -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I$OMP/include" \
+  -DOpenMP_C_LIB_NAMES=omp -DOpenMP_CXX_LIB_NAMES=omp \
+  -DOpenMP_omp_LIBRARY="$OMP/lib/libomp.dylib" \
+  ${EXTRA[@]+"${EXTRA[@]}"}
+
+cmake --build "$BUILD" -j "$JOBS"
+if [[ "$RUN_TESTS" == "1" ]]; then
+  cmake --build "$BUILD" -j "$JOBS" --target tests
+  (cd "$BUILD" && ctest -j "$JOBS" --output-on-failure -L GTest -LE "Slow|Integration")
+fi
+cmake --install "$BUILD"
+
+echo
+echo "Installed to $PREFIX. Load it with:"
+echo "  source \"$PREFIX/bin/GMXRC\""

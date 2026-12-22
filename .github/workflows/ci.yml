@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  metal:
+    name: Metal backend
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S metal -B build/metal -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/metal -j
+      - name: Test (skips if the runner exposes no Metal device)
+        run: ctest --test-dir build/metal --output-on-failure -V
+
+  gromacs:
+    name: GROMACS (Apple Silicon, CPU)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Dependencies
+        run: brew install ninja libomp fftw hwloc
+      - name: Apply patches
+        run: scripts/apply-patches.sh
+      - name: Build and install
+        run: scripts/build.sh --prefix "$PWD/install"
+      - name: Smoke test
+        run: |
+          install/bin/gmx --version
+          scripts/bench.sh --size 1
