@@ -33,6 +33,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 4 | GPU update and constraints (LINCS/SETTLE), bonded interactions, GPU-resident steps | `patches/` | **done**: `mdrun -update gpu` keeps the state on the GPU between search steps; `-bonded gpu` runs every bonded type the GPU path supports |
 | 5 | GPU performance: profile the step, remove scheduling bubbles, faster FFT | `patches/` | **done**: one command queue for all streams and a paired real-to-complex FFT; 16% faster at 97k atoms, 42% at 12k |
 | 6 | Test coverage: the full GROMACS test suite on the Metal build, tests in CI | `.github/`, `scripts/` | **done**: all 104 test binaries pass on the GPU; CI builds and runs them |
+| 7 | Free-energy non-bonded kernels on the GPU (`-nbfe gpu`) | `patches/` | **done**: perturbed pairs, their energies, dV/dλ and foreign-λ energies on the GPU; the kernel is 7.5× faster than the CPU one on 6 threads |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -593,3 +594,109 @@ situation, the 53 quick unit tests and the 30 integration tests pass.
 Testing on the GPU itself still needs an Apple Silicon machine with a real
 GPU, such as a self-hosted runner.
 
+## Phase 7 details
+
+Phase 7 ports upstream's GPU free-energy kernels, so far CUDA-only, to
+Metal (patches `0012` and `0013`). With `mdrun -nbfe gpu`, the perturbed
+atom pairs of an alchemical run stay on the GPU with the rest of the
+non-bonded work. As upstream, the GPU free-energy path is opt-in: the
+default `-nbfe auto` keeps it on the CPU.
+
+**What runs on the GPU.** Two MSL kernels, ports of
+`nbfe_cuda_kernel.cuh` and `nbfe_foreign_cuda_kernel.cuh`:
+
+- `nbnxm_fep_kernel`: forces and shift forces of the perturbed pairs, and
+  on energy steps their Coulomb and LJ energies and dV/dλ.
+- `nbnxm_fep_foreign_kernel`: on dH/dλ output steps, the energies and dV/dλ
+  at every foreign λ, which `dhdl.xvg` needs. It runs when soft-core is on
+  and the run has foreign λ values.
+
+Both use the Beutler soft-core with sc-power 1 or 2, A and B states, and
+the atom-pair free-energy list that the search builds. One 32-wide
+SIMD-group takes one perturbed i-atom, one j-atom per lane. The flavours
+are function constants: plain cut-off, reaction field or Ewald
+electrostatics; plain, geometric or Lorentz–Berthelot LJ; force or
+potential switch; twin cut-off. MSL has no `erf`, so the Ewald exclusion
+correction uses a Taylor series below 0.5 and 1 − erfc above. The self
+pair has β·r ≈ 2·10⁻³, where 1 − erfc would lose most of its digits. The
+kernels live in their own library, which is compiled at the first
+free-energy launch.
+
+The host side was already backend-neutral, apart from the upload of the
+per-atom A/B charges and LJ parameters, which was CUDA-only. `0012`
+enables it for Metal. `0013` sets the `NonbondedFE` capability and adds two
+Metal-only refusals to the `-nbfe gpu` check:
+- **LJ-PME**: the kernels have no LJ-Ewald flavours.
+- **A non-zero `delta-lambda`**: λ goes to the device once at setup, so a
+  changing λ would otherwise be ignored without warning.
+
+Upstream's other limits stay: Beutler soft-core only, no expanded
+ensemble.
+
+**Validation.** Three checks, on an M4 Pro:
+
+- **`MdrunFEPTests`**: all 12 FreeEnergyReferenceTest systems run with
+  `-nbfe gpu` (the log says "Non-bonded free-energy calculations on the
+  GPU") and pass. The tests check energies, dV/dλ and every `dhdl.xvg`
+  column against reference data from the CPU.
+- **CPU vs GPU, step by step**: the test systems are small and use PME with
+  force switch, and in single precision the tests compare no forces. So a
+  separate script compared step-0 forces, energies, dV/dλ, the virial and
+  the `dhdl.xvg` columns between `-nbfe cpu` and `-nbfe gpu`. It covered
+  26 configurations built from the test systems:
+  - analytical Ewald with force switch, potential switch and potential
+    shift; twin cut-off; reaction field; plain cut-off;
+  - soft-core off; sc-power 2; λ states 0, 4, 12 and 19;
+  - decoupling with and without intramolecular coupling; a net-charge
+    system;
+  - LJ parameters: the switched-LJ variants use the type table and the
+    others the geometric combination rule; eight were repeated with
+    Lorentz–Berthelot rules.
+
+  Forces agree to the precision `gmx dump` prints: the RMS difference is at
+  most 1·10⁻³ kJ mol⁻¹ nm⁻¹, against force RMS values of 830–1,100.
+  Energies and dV/dλ agree to the printed six digits. Foreign-λ energies
+  agree to 2·10⁻³ kJ/mol.
+- **Full suite**: the whole test suite still passes, 104 of 104 binaries.
+
+**A virial difference, traced to upstream's CPU path.** With reaction
+field or plain cut-off, and only there, one virial component differed
+between the CPU and GPU free-energy runs: Vir-YY, by up to 20 kJ/mol, in
+these triclinic test boxes. Forces and energies were identical. To find the
+correct value, a copy of the system with flexible water (no constraints)
+was run with all coordinates and the box scaled along y by 1 ± ε. The
+finite difference gives Ξ_yy = ½ dE/dε, stable at −881.8 to −882.0 for ε
+from 0.001 to 0.004. The three runs gave:
+
+| Run | Vir-YY (kJ/mol) |
+|---|---|
+| `-nbfe gpu` (this phase) | −881.9 |
+| `-nb gpu -nbfe cpu` | −860.3 |
+| `-nb cpu` | −875.9 |
+
+So the GPU kernel is right, and upstream's CPU free-energy path is off for
+this case. Plain cut-off shows the same pattern, but there the force jumps
+at the cut-off and the finite difference is not a usable reference.
+Non-perturbed runs, and all PME runs, agree to six digits. The CPU-side
+cause was not investigated here.
+
+**Performance.** The test was 64 copies of the "relative" system (an
+asparagine with perturbed charges and types, in water): 11,328 atoms with
+64 perturbed molecules, in a triclinic box. Runs used 6 OpenMP threads and
+`-notunepme`; figures are the median of 3 runs. Upstream refuses GPU
+update for this system because it perturbs masses and constraints, so
+update ran on the CPU in all cases.
+
+| Setup | `-nbfe cpu` | `-nbfe gpu` |
+|---|---|---|
+| Free-energy kernel alone, per step | 1.27 ms (CPU, 6 threads) | 0.17 ms (GPU) |
+| Reaction field, SD, 2 fs | 69.3 ns/day | 87.5 ns/day (1.26×) |
+| PME on the GPU, md-vv, 1 fs | 22.7 ns/day | 24.4 ns/day (1.07×) |
+| PME on the GPU, SD, 2 fs | 33.5 ns/day | 33.0 ns/day |
+
+The end-to-end gain is only as large as the CPU time the move frees. In
+the PME runs the GPU is the critical path. The PME grid is 104³ (the box
+is 12 nm), and its two FFTs take 1.7 ms per step, ten times the
+free-energy kernel. Moving the free-energy work onto the GPU then adds GPU
+time without shortening the step. The FFT at this size is the obvious next
+target for performance.
