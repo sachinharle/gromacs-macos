@@ -1,7 +1,7 @@
-From a309267733b5b2190317b5ceb0b4fe33b2261ea6 Mon Sep 17 00:00:00 2001
+From 7f5e1686d0f6ce718eacf46994f3fa24f3be7684 Mon Sep 17 00:00:00 2001
 From: sachinmitwpu <sachinharle@mitwpu.edu.in>
 Date: Tue, 22 Dec 2026 12:39:47 +0530
-Subject: [PATCH 2/6] gpu_utils, hardware: Metal device, stream, buffer and
+Subject: [PATCH 2/9] gpu_utils, hardware: Metal device, stream, buffer and
  event layer
 
 A plain C++ runtime interface (metal_runtime.h) over an Objective-C++

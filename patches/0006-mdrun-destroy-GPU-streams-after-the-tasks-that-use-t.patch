@@ -1,7 +1,7 @@
-From 9b0d013a803f3126ab4b3431ca70cef1c4600840 Mon Sep 17 00:00:00 2001
+From 7c01e2bf02e7bbfed7de317552cb24e5a59474e2 Mon Sep 17 00:00:00 2001
 From: sachinmitwpu <sachinharle@mitwpu.edu.in>
 Date: Tue, 22 Dec 2026 12:39:47 +0530
-Subject: [PATCH 6/6] mdrun: destroy GPU streams after the tasks that use them
+Subject: [PATCH 6/9] mdrun: destroy GPU streams after the tasks that use them
  on exceptions
 
 Mdrunner::mdrunner() resets the forcerec before the DeviceStreamManager on

@@ -1,7 +1,7 @@
-From c705db744f98cc4f31bc8ca84ded26ebb7b306ff Mon Sep 17 00:00:00 2001
+From 0fd3da900c64067d9043f0982008e0f7eda78c40 Mon Sep 17 00:00:00 2001
 From: sachinmitwpu <sachinharle@mitwpu.edu.in>
 Date: Tue, 22 Dec 2026 12:39:47 +0530
-Subject: [PATCH 4/6] fft: built-in Metal GPU FFT backend
+Subject: [PATCH 4/9] fft: built-in Metal GPU FFT backend
 
 Gpu3dFft::ImplMetal does the out-of-place real-to-complex and
 complex-to-real 3D transforms PME needs as three batched 1D passes (z, y, x)

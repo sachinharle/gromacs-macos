@@ -1,7 +1,7 @@
-From 1cd9e09f39db6a7c1b024e9d33f4ccaeeb3b26dd Mon Sep 17 00:00:00 2001
+From d2b93073226a8136020789afc8c880fb759bb57f Mon Sep 17 00:00:00 2001
 From: sachinmitwpu <sachinharle@mitwpu.edu.in>
 Date: Tue, 22 Dec 2026 12:39:47 +0530
-Subject: [PATCH 5/6] ewald: PME on Metal GPUs
+Subject: [PATCH 5/9] ewald: PME on Metal GPUs
 
 Port of the OpenCL PME kernels to the Metal Shading Language: spline
 computation and charge spreading, the reciprocal-space solve with energy and
