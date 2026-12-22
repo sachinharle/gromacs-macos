@@ -6,7 +6,7 @@ backend** being developed against upstream GROMACS.
 | Part | What it is | State |
 |---|---|---|
 | **Build kit** (`scripts/`, `cmake/`) | Builds upstream GROMACS for Apple Silicon: ARM NEON SIMD kernels, OpenMP through Homebrew's libomp, FFTW, Accelerate, thread-MPI or Open MPI | works |
-| **Metal backend** (`metal/`) | A GPU compute backend for Apple GPUs, validated kernel by kernel against a CPU reference | phase 0: standalone nonbonded kernel |
+| **Metal backend** (`metal/`) | A GPU compute backend for Apple GPUs, validated kernel by kernel against a CPU reference | phase 1: GROMACS-layout cluster-pair kernels (RF/Ewald, LJ cut/LJ-PME, exclusions, rolling pruning), not yet inside `mdrun` |
 | **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | series empty so far |
 
 ## Quick start (CPU build)
@@ -42,12 +42,14 @@ cmake --build build/metal
 ctest --test-dir build/metal -V
 ```
 
-The test runs a 3,000-atom and a 30,000-atom LJ + reaction-field system on the
-GPU and on a double-precision CPU reference, and checks that energies and
-forces agree. On an M4 Pro: relative force error about 1e-6, and about 10 ms
-per evaluation for 30k atoms with the all-pairs kernel.
+`test_nbnxm` runs the cluster-pair kernels on a water box with exclusions,
+for every flavour, and compares forces, energies and the virial with a
+double-precision reference. On an M4 Pro the relative RMS force error is
+about 1e-6. `build/metal/bench_nbnxm 32000` times them: about 1 ms per force
+evaluation for 96,000 atoms with Ewald real-space electrostatics (the
+reciprocal-space PME part comes in phase 3).
 
-The roadmap (NBNXM pair-list kernels, `GMX_GPU=Metal`, PME with VkFFT's Metal
+The roadmap (`GMX_GPU=Metal` inside `mdrun`, PME with VkFFT's Metal
 backend, GPU update and constraints) is in
 [docs/metal-backend.md](docs/metal-backend.md).
 

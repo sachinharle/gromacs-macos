@@ -15,16 +15,22 @@ endif()
 
 # Embed the Metal source in the library; it is compiled at runtime by
 # MTLDevice newLibraryWithSource, so no offline Metal toolchain is needed.
-set(KERNEL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/kernels/nonbonded.metal)
-set(KERNEL_HDR ${CMAKE_CURRENT_BINARY_DIR}/generated/nonbonded_metal_source.h)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KERNEL_SRC})
-file(READ ${KERNEL_SRC} KERNEL_TEXT)
-file(WRITE ${KERNEL_HDR}
-  "#pragma once\nstatic const char* kNonbondedMetalSource = R\"GMXMETAL(${KERNEL_TEXT})GMXMETAL\";\n")
+function(gmx_metal_embed_kernel source header symbol)
+  set(src ${CMAKE_CURRENT_SOURCE_DIR}/kernels/${source})
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${src})
+  file(READ ${src} text)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/${header}
+    "#pragma once\nstatic const char* ${symbol} = R\"GMXMETAL(${text})GMXMETAL\";\n")
+endfunction()
+gmx_metal_embed_kernel(nonbonded.metal nonbonded_metal_source.h kNonbondedMetalSource)
+gmx_metal_embed_kernel(nbnxm.metal     nbnxm_metal_source.h     kNbnxmMetalSource)
 
 add_library(gmx_metal
   src/nonbonded_metal.mm
-  src/reference.cpp)
+  src/reference.cpp
+  src/nbnxm_metal.mm
+  src/pairlist.cpp
+  src/reference_nbnxm.cpp)
 target_include_directories(gmx_metal
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -37,5 +43,15 @@ if(BUILD_TESTING)
   target_link_libraries(test_nonbonded PRIVATE gmx_metal)
   add_test(NAME metal_nonbonded_3k  COMMAND test_nonbonded 3000)
   add_test(NAME metal_nonbonded_30k COMMAND test_nonbonded 30000)
-  set_tests_properties(metal_nonbonded_3k metal_nonbonded_30k PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test_nbnxm tests/test_nbnxm.cpp)
+  target_link_libraries(test_nbnxm PRIVATE gmx_metal)
+  add_test(NAME metal_nbnxm_water_4.5k COMMAND test_nbnxm 1500)
+  add_test(NAME metal_nbnxm_water_15k  COMMAND test_nbnxm 5000)
+
+  add_executable(bench_nbnxm tests/bench_nbnxm.cpp)
+  target_link_libraries(bench_nbnxm PRIVATE gmx_metal)
+
+  set_tests_properties(metal_nonbonded_3k metal_nonbonded_30k
+                       metal_nbnxm_water_4.5k metal_nbnxm_water_15k
+                       PROPERTIES SKIP_RETURN_CODE 77)
 endif()
