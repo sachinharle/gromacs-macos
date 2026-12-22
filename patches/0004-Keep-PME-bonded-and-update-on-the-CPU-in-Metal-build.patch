@@ -1,0 +1,577 @@
+From c9fc91d0be01a28f00c80290f1b2c0d64dd361de Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:23:08 +0530
+Subject: [PATCH 4/4] Keep PME, bonded and update on the CPU in Metal builds
+
+The Metal backend offloads only short-range non-bonded work for now. PME-GPU
+entry points become inline stubs via new PME_GPU_FUNC_* macros, GPU
+listed-forces use the existing stubs, and GPU capabilities report PME,
+bonded, update and buffer ops as unsupported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/ewald/pme.h                       |  98 +++++++--------
+ src/gromacs/ewald/pme_gpu_internal.h          | 118 +++++++++---------
+ src/gromacs/fft/binary_information.cpp        |   9 +-
+ src/gromacs/fft/fft5d.cpp                     |   2 +-
+ src/gromacs/gpu_utils/capabilities.h          |  16 +--
+ src/gromacs/gpu_utils/gpu_macros.h            |  17 +++
+ .../listed_forces/listed_forces_gpu_impl.cpp  |   4 +-
+ 7 files changed, 141 insertions(+), 123 deletions(-)
+
+diff --git a/src/gromacs/ewald/pme.h b/src/gromacs/ewald/pme.h
+index 7029f95..12dd0e3 100644
+--- a/src/gromacs/ewald/pme.h
++++ b/src/gromacs/ewald/pme.h
+@@ -364,8 +364,8 @@ inline bool pme_gpu_task_enabled(const gmx_pme_t* pme)
+  * \param[in] pmeGpu             The PME GPU structure.
+  * \param[in] useNvshmem         should use NVSHMEM.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_use_nvshmem(PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu),
+-                                            bool    GPU_FUNC_ARGUMENT(useNvshmem)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_use_nvshmem(PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                            bool    PME_GPU_FUNC_ARGUMENT(useNvshmem)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief Returns the block size requirement
+  *
+@@ -374,8 +374,8 @@ GPU_FUNC_QUALIFIER void pme_gpu_use_nvshmem(PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu),
+  *
+  * \param[in]  pme  The PME data structure.
+  */
+-GPU_FUNC_QUALIFIER int pme_gpu_get_block_size(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme))
+-        GPU_FUNC_TERM_WITH_RETURN(0);
++PME_GPU_FUNC_QUALIFIER int pme_gpu_get_block_size(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme))
++        PME_GPU_FUNC_TERM_WITH_RETURN(0);
+ 
+ // The following functions are all the PME GPU entry points,
+ // currently inlining to nothing on non-CUDA builds.
+@@ -385,7 +385,7 @@ GPU_FUNC_QUALIFIER int pme_gpu_get_block_size(const gmx_pme_t* GPU_FUNC_ARGUMENT
+  *
+  * \param[in] pme            The PME structure.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_reset_timings(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_reset_timings(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief
+  * Copies the PME GPU timings to the gmx_wallclock_gpu_pme_t structure (for log output). To be called at the run end.
+@@ -393,8 +393,8 @@ GPU_FUNC_QUALIFIER void pme_gpu_reset_timings(const gmx_pme_t* GPU_FUNC_ARGUMENT
+  * \param[in] pme               The PME structure.
+  * \param[in] timings           The gmx_wallclock_gpu_pme_t structure.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_get_timings(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                            gmx_wallclock_gpu_pme_t* GPU_FUNC_ARGUMENT(timings)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_get_timings(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                            gmx_wallclock_gpu_pme_t* PME_GPU_FUNC_ARGUMENT(timings)) PME_GPU_FUNC_TERM;
+ 
+ /* The main PME GPU functions */
+ 
+@@ -405,10 +405,10 @@ GPU_FUNC_QUALIFIER void pme_gpu_get_timings(const gmx_pme_t* GPU_FUNC_ARGUMENT(p
+  * \param[in] updateBox         Whether the simulation box should be updated
+  * \param[in] stepWork          The required work for this simulation step
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_prepare_computation(gmx_pme_t*   GPU_FUNC_ARGUMENT(pme),
+-                                                    const matrix GPU_FUNC_ARGUMENT(box),
+-                                                    bool         GPU_FUNC_ARGUMENT(updateBox),
+-                                                    const gmx::StepWorkload& GPU_FUNC_ARGUMENT(stepWork)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_prepare_computation(gmx_pme_t*   PME_GPU_FUNC_ARGUMENT(pme),
++                                                    const matrix PME_GPU_FUNC_ARGUMENT(box),
++                                                    bool         PME_GPU_FUNC_ARGUMENT(updateBox),
++                                                    const gmx::StepWorkload& PME_GPU_FUNC_ARGUMENT(stepWork)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief
+  * Launches first stage of PME on GPU - spreading kernel.
+@@ -425,13 +425,13 @@ GPU_FUNC_QUALIFIER void pme_gpu_prepare_computation(gmx_pme_t*   GPU_FUNC_ARGUME
+  *                                           direct GPU PME-PP communication is active
+  * \param[in] useMdGpuGraph                  Whether MD GPU Graph is in use.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_launch_spread(gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                              GpuEventSynchronizer* GPU_FUNC_ARGUMENT(xReadyOnDevice),
+-                                              gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle),
+-                                              real           GPU_FUNC_ARGUMENT(lambdaQ),
+-                                              bool           GPU_FUNC_ARGUMENT(useGpuDirectComm),
+-                                              gmx::PmeCoordinateReceiverGpu* GPU_FUNC_ARGUMENT(pmeCoordinateReceiverGpu),
+-                                              bool GPU_FUNC_ARGUMENT(useMdGpuGraph)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_launch_spread(gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                              GpuEventSynchronizer* PME_GPU_FUNC_ARGUMENT(xReadyOnDevice),
++                                              gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle),
++                                              real           PME_GPU_FUNC_ARGUMENT(lambdaQ),
++                                              bool           PME_GPU_FUNC_ARGUMENT(useGpuDirectComm),
++                                              gmx::PmeCoordinateReceiverGpu* PME_GPU_FUNC_ARGUMENT(pmeCoordinateReceiverGpu),
++                                              bool PME_GPU_FUNC_ARGUMENT(useMdGpuGraph)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief
+  * Launches middle stages of PME (FFT R2C, solving, FFT C2R) either on GPU or on CPU, depending on the run mode.
+@@ -440,10 +440,10 @@ GPU_FUNC_QUALIFIER void pme_gpu_launch_spread(gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+  * \param[in] wcycle            The wallclock counter.
+  * \param[in] stepWork          The required work for this simulation step
+  */
+-GPU_FUNC_QUALIFIER void
+-pme_gpu_launch_complex_transforms(gmx_pme_t*     GPU_FUNC_ARGUMENT(pme),
+-                                  gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle),
+-                                  const gmx::StepWorkload& GPU_FUNC_ARGUMENT(stepWork)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void
++pme_gpu_launch_complex_transforms(gmx_pme_t*     PME_GPU_FUNC_ARGUMENT(pme),
++                                  gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle),
++                                  const gmx::StepWorkload& PME_GPU_FUNC_ARGUMENT(stepWork)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief
+  * Launches last stage of PME on GPU - force gathering and D2H force transfer.
+@@ -453,10 +453,10 @@ pme_gpu_launch_complex_transforms(gmx_pme_t*     GPU_FUNC_ARGUMENT(pme),
+  * \param[in] lambdaQ           The Coulomb lambda to use when calculating the results.
+  * \param[in] computeVirial     Whether this is a virial step.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_launch_gather(gmx_pme_t*     GPU_FUNC_ARGUMENT(pme),
+-                                              gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle),
+-                                              real           GPU_FUNC_ARGUMENT(lambdaQ),
+-                                              bool GPU_FUNC_ARGUMENT(computeVirial)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_launch_gather(gmx_pme_t*     PME_GPU_FUNC_ARGUMENT(pme),
++                                              gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle),
++                                              real           PME_GPU_FUNC_ARGUMENT(lambdaQ),
++                                              bool PME_GPU_FUNC_ARGUMENT(computeVirial)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief
+  * Attempts to complete PME GPU tasks.
+@@ -478,14 +478,14 @@ GPU_FUNC_QUALIFIER void pme_gpu_launch_gather(gmx_pme_t*     GPU_FUNC_ARGUMENT(p
+  *                             than waited for
+  * \returns                    True if the PME GPU tasks have completed
+  */
+-GPU_FUNC_QUALIFIER bool pme_gpu_try_finish_task(gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                                const gmx::StepWorkload& GPU_FUNC_ARGUMENT(stepWork),
+-                                                gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle),
+-                                                gmx::ForceWithVirial* GPU_FUNC_ARGUMENT(forceWithVirial),
+-                                                gmx_enerdata_t*   GPU_FUNC_ARGUMENT(enerd),
+-                                                real              GPU_FUNC_ARGUMENT(lambdaQ),
+-                                                GpuTaskCompletion GPU_FUNC_ARGUMENT(completionKind))
+-        GPU_FUNC_TERM_WITH_RETURN(false);
++PME_GPU_FUNC_QUALIFIER bool pme_gpu_try_finish_task(gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                                const gmx::StepWorkload& PME_GPU_FUNC_ARGUMENT(stepWork),
++                                                gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle),
++                                                gmx::ForceWithVirial* PME_GPU_FUNC_ARGUMENT(forceWithVirial),
++                                                gmx_enerdata_t*   PME_GPU_FUNC_ARGUMENT(enerd),
++                                                real              PME_GPU_FUNC_ARGUMENT(lambdaQ),
++                                                GpuTaskCompletion PME_GPU_FUNC_ARGUMENT(completionKind))
++        PME_GPU_FUNC_TERM_WITH_RETURN(false);
+ 
+ /*! \brief
+  * Blocks until PME GPU tasks are completed, and gets the output forces and virial/energy
+@@ -498,12 +498,12 @@ GPU_FUNC_QUALIFIER bool pme_gpu_try_finish_task(gmx_pme_t* GPU_FUNC_ARGUMENT(pme
+  * \param[out] enerd           The output energies
+  * \param[in]  lambdaQ         The Coulomb lambda to use when calculating the results.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_wait_and_reduce(gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                                const gmx::StepWorkload& GPU_FUNC_ARGUMENT(stepWork),
+-                                                gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle),
+-                                                gmx::ForceWithVirial* GPU_FUNC_ARGUMENT(forceWithVirial),
+-                                                gmx_enerdata_t* GPU_FUNC_ARGUMENT(enerd),
+-                                                real GPU_FUNC_ARGUMENT(lambdaQ)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_wait_and_reduce(gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                                const gmx::StepWorkload& PME_GPU_FUNC_ARGUMENT(stepWork),
++                                                gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle),
++                                                gmx::ForceWithVirial* PME_GPU_FUNC_ARGUMENT(forceWithVirial),
++                                                gmx_enerdata_t* PME_GPU_FUNC_ARGUMENT(enerd),
++                                                real PME_GPU_FUNC_ARGUMENT(lambdaQ)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief Do house-keeping at the end of a PME GPU step.
+  *
+@@ -515,29 +515,29 @@ GPU_FUNC_QUALIFIER void pme_gpu_wait_and_reduce(gmx_pme_t* GPU_FUNC_ARGUMENT(pme
+  * \param[in] gpuGraphWithSeparatePmeRank    Whether MD GPU Graph with separate PME rank is in use.
+  * \param[in] wcycle                         The wallclock counter.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_finish_step(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                            bool GPU_FUNC_ARGUMENT(gpuGraphWithSeparatePmeRank),
+-                                            gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_finish_step(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                            bool PME_GPU_FUNC_ARGUMENT(gpuGraphWithSeparatePmeRank),
++                                            gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief Set pointer to device copy of coordinate data.
+  * \param[in] pme            The PME data structure.
+  * \param[in] d_x            The pointer to the positions buffer to be set
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_set_device_x(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                             DeviceBuffer<gmx::RVec> GPU_FUNC_ARGUMENT(d_x)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_set_device_x(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                             DeviceBuffer<gmx::RVec> PME_GPU_FUNC_ARGUMENT(d_x)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief Get pointer to device copy of force data.
+  * \param[in] pme            The PME data structure.
+  * \returns                  Pointer to force data
+  */
+-GPU_FUNC_QUALIFIER DeviceBuffer<gmx::RVec> pme_gpu_get_device_f(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme))
+-        GPU_FUNC_TERM_WITH_RETURN(DeviceBuffer<gmx::RVec>{});
++PME_GPU_FUNC_QUALIFIER DeviceBuffer<gmx::RVec> pme_gpu_get_device_f(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme))
++        PME_GPU_FUNC_TERM_WITH_RETURN(DeviceBuffer<gmx::RVec>{});
+ 
+ /*! \brief Get pointer to the device synchronizer object that allows syncing on PME force calculation completion
+  * \param[in] pme            The PME data structure.
+  * \returns                  Pointer to synchronizer
+  */
+-GPU_FUNC_QUALIFIER GpuEventSynchronizer* pme_gpu_get_f_ready_synchronizer(const gmx_pme_t* GPU_FUNC_ARGUMENT(pme))
+-        GPU_FUNC_TERM_WITH_RETURN(nullptr);
++PME_GPU_FUNC_QUALIFIER GpuEventSynchronizer* pme_gpu_get_f_ready_synchronizer(const gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme))
++        PME_GPU_FUNC_TERM_WITH_RETURN(nullptr);
+ 
+ #endif
+diff --git a/src/gromacs/ewald/pme_gpu_internal.h b/src/gromacs/ewald/pme_gpu_internal.h
+index 88d3307..d0bf53a 100644
+--- a/src/gromacs/ewald/pme_gpu_internal.h
++++ b/src/gromacs/ewald/pme_gpu_internal.h
+@@ -113,15 +113,15 @@ enum class GridOrdering
+ int pme_gpu_get_atom_data_block_size(int parallelExecutionSize);
+ 
+ /*!\brief Return the number of atoms per warp */
+-GPU_FUNC_QUALIFIER int pme_gpu_get_atoms_per_warp(const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu))
+-        GPU_FUNC_TERM_WITH_RETURN(0);
++PME_GPU_FUNC_QUALIFIER int pme_gpu_get_atoms_per_warp(const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu))
++        PME_GPU_FUNC_TERM_WITH_RETURN(0);
+ 
+ /*! \libinternal \brief
+  * Synchronizes the current computation, waiting for the GPU kernels/transfers to finish.
+  *
+  * \param[in] pmeGpu            The PME GPU structure.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_synchronize(const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_synchronize(const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * Allocates the fixed size energy and virial buffer both on GPU and CPU.
+@@ -378,16 +378,16 @@ void pme_gpu_destroy_3dfft(const PmeGpu* pmeGpu);
+  * \param[in]  useMdGpuGraph             Whether MD GPU Graph is in use.
+  * \param[in]  wcycle                    The wallclock counter.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_spread(PmeGpu*               GPU_FUNC_ARGUMENT(pmeGpu),
+-                                       GpuEventSynchronizer* GPU_FUNC_ARGUMENT(xReadyOnDevice),
+-                                       gmx::ArrayRef<PmeAndFftGrids> GPU_FUNC_ARGUMENT(h_grids),
+-                                       bool GPU_FUNC_ARGUMENT(computeSplines),
+-                                       bool GPU_FUNC_ARGUMENT(spreadCharges),
+-                                       real GPU_FUNC_ARGUMENT(lambda),
+-                                       bool GPU_FUNC_ARGUMENT(useGpuDirectComm),
+-                                       gmx::PmeCoordinateReceiverGpu* GPU_FUNC_ARGUMENT(pmeCoordinateReceiverGpu),
+-                                       bool           GPU_FUNC_ARGUMENT(useMdGpuGraph),
+-                                       gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_spread(PmeGpu*               PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                       GpuEventSynchronizer* PME_GPU_FUNC_ARGUMENT(xReadyOnDevice),
++                                       gmx::ArrayRef<PmeAndFftGrids> PME_GPU_FUNC_ARGUMENT(h_grids),
++                                       bool PME_GPU_FUNC_ARGUMENT(computeSplines),
++                                       bool PME_GPU_FUNC_ARGUMENT(spreadCharges),
++                                       real PME_GPU_FUNC_ARGUMENT(lambda),
++                                       bool PME_GPU_FUNC_ARGUMENT(useGpuDirectComm),
++                                       gmx::PmeCoordinateReceiverGpu* PME_GPU_FUNC_ARGUMENT(pmeCoordinateReceiverGpu),
++                                       bool           PME_GPU_FUNC_ARGUMENT(useMdGpuGraph),
++                                       gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * 3D FFT R2C/C2R routine.
+@@ -409,11 +409,11 @@ void pme_gpu_3dfft(const PmeGpu* pmeGpu, enum gmx_fft_direction direction, int g
+  * \param[in]     gridOrdering            Specifies the dimenion ordering of the complex grid. TODO: store this information?
+  * \param[in]     computeEnergyAndVirial  Tells if the energy and virial computation should be performed.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_solve(PmeGpu*      GPU_FUNC_ARGUMENT(pmeGpu),
+-                                      int          GPU_FUNC_ARGUMENT(gridIndex),
+-                                      t_complex*   GPU_FUNC_ARGUMENT(h_grid),
+-                                      GridOrdering GPU_FUNC_ARGUMENT(gridOrdering),
+-                                      bool GPU_FUNC_ARGUMENT(computeEnergyAndVirial)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_solve(PmeGpu*      PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                      int          PME_GPU_FUNC_ARGUMENT(gridIndex),
++                                      t_complex*   PME_GPU_FUNC_ARGUMENT(h_grid),
++                                      GridOrdering PME_GPU_FUNC_ARGUMENT(gridOrdering),
++                                      bool PME_GPU_FUNC_ARGUMENT(computeEnergyAndVirial)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * A GPU force gathering function.
+@@ -424,36 +424,36 @@ GPU_FUNC_QUALIFIER void pme_gpu_solve(PmeGpu*      GPU_FUNC_ARGUMENT(pmeGpu),
+  * \param[in] wcycle   The wallclock counter.
+  * \param[in] computeVirial  Whether this is a virial step.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_gather(PmeGpu*                       GPU_FUNC_ARGUMENT(pmeGpu),
+-                                       gmx::ArrayRef<PmeAndFftGrids> GPU_FUNC_ARGUMENT(h_grids),
+-                                       float                         GPU_FUNC_ARGUMENT(lambda),
+-                                       gmx_wallcycle*                GPU_FUNC_ARGUMENT(wcycle),
+-                                       bool GPU_FUNC_ARGUMENT(computeVirial)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_gather(PmeGpu*                       PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                       gmx::ArrayRef<PmeAndFftGrids> PME_GPU_FUNC_ARGUMENT(h_grids),
++                                       float                         PME_GPU_FUNC_ARGUMENT(lambda),
++                                       gmx_wallcycle*                PME_GPU_FUNC_ARGUMENT(wcycle),
++                                       bool PME_GPU_FUNC_ARGUMENT(computeVirial)) PME_GPU_FUNC_TERM;
+ 
+ 
+ /*! \brief Sets the device pointer to coordinate data
+  * \param[in] pmeGpu         The PME GPU structure.
+  * \param[in] d_x            Pointer to coordinate data
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_set_kernelparam_coordinates(const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu),
+-                                                            DeviceBuffer<gmx::RVec> GPU_FUNC_ARGUMENT(d_x)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_set_kernelparam_coordinates(const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                                            DeviceBuffer<gmx::RVec> PME_GPU_FUNC_ARGUMENT(d_x)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief Return pointer to device copy of force data.
+  * \param[in] pmeGpu         The PME GPU structure.
+  * \returns                  Pointer to force data
+  */
+-GPU_FUNC_QUALIFIER DeviceBuffer<gmx::RVec> pme_gpu_get_kernelparam_forces(const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu))
+-        GPU_FUNC_TERM_WITH_RETURN(DeviceBuffer<gmx::RVec>{});
++PME_GPU_FUNC_QUALIFIER DeviceBuffer<gmx::RVec> pme_gpu_get_kernelparam_forces(const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu))
++        PME_GPU_FUNC_TERM_WITH_RETURN(DeviceBuffer<gmx::RVec>{});
+ 
+-GPU_FUNC_QUALIFIER void pme_gpu_set_kernelparam_useNvshmem(const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu),
+-                                                           bool GPU_FUNC_ARGUMENT(useNvshmem)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_set_kernelparam_useNvshmem(const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                                           bool PME_GPU_FUNC_ARGUMENT(useNvshmem)) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief Return pointer to the sync object triggered after the PME force calculation completion
+  * \param[in] pmeGpu         The PME GPU structure.
+  * \returns                  Pointer to sync object
+  */
+-GPU_FUNC_QUALIFIER GpuEventSynchronizer* pme_gpu_get_forces_ready_synchronizer(
+-        const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu)) GPU_FUNC_TERM_WITH_RETURN(nullptr);
++PME_GPU_FUNC_QUALIFIER GpuEventSynchronizer* pme_gpu_get_forces_ready_synchronizer(
++        const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu)) PME_GPU_FUNC_TERM_WITH_RETURN(nullptr);
+ 
+ /*! \libinternal \brief
+  * Returns the PME GPU settings
+@@ -504,9 +504,9 @@ inline void pme_gpu_set_testing(PmeGpu* pmeGpu, bool testing)
+  * \param[in] lambda             The lambda value to use when calculating the results.
+  * \param[out] output            Pointer to output where energy and virial should be stored.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_getEnergyAndVirial(const gmx_pme_t& GPU_FUNC_ARGUMENT(pme),
+-                                                   float            GPU_FUNC_ARGUMENT(lambda),
+-                                                   PmeOutput* GPU_FUNC_ARGUMENT(output)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_getEnergyAndVirial(const gmx_pme_t& PME_GPU_FUNC_ARGUMENT(pme),
++                                                   float            PME_GPU_FUNC_ARGUMENT(lambda),
++                                                   PmeOutput* PME_GPU_FUNC_ARGUMENT(output)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * Returns the GPU outputs (forces, energy and virial)
+@@ -516,10 +516,10 @@ GPU_FUNC_QUALIFIER void pme_gpu_getEnergyAndVirial(const gmx_pme_t& GPU_FUNC_ARG
+  * \param[in] lambdaQ            The Coulomb lambda to use when finalizing the output.
+  * \returns                           The output object.
+  */
+-GPU_FUNC_QUALIFIER PmeOutput pme_gpu_getOutput(gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                               bool       GPU_FUNC_ARGUMENT(computeEnergyAndVirial),
+-                                               real       GPU_FUNC_ARGUMENT(lambdaQ))
+-        GPU_FUNC_TERM_WITH_RETURN(PmeOutput{});
++PME_GPU_FUNC_QUALIFIER PmeOutput pme_gpu_getOutput(gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                               bool       PME_GPU_FUNC_ARGUMENT(computeEnergyAndVirial),
++                                               real       PME_GPU_FUNC_ARGUMENT(lambdaQ))
++        PME_GPU_FUNC_TERM_WITH_RETURN(PmeOutput{});
+ 
+ /*! \libinternal \brief
+  * Updates the unit cell parameters. Does not check if update is necessary - that is done in pme_gpu_prepare_computation().
+@@ -527,8 +527,8 @@ GPU_FUNC_QUALIFIER PmeOutput pme_gpu_getOutput(gmx_pme_t* GPU_FUNC_ARGUMENT(pme)
+  * \param[in] pme            The PME structure.
+  * \param[in] box            The unit cell box.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_update_input_box(gmx_pme_t*   GPU_FUNC_ARGUMENT(pme),
+-                                                 const matrix GPU_FUNC_ARGUMENT(box)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_update_input_box(gmx_pme_t*   PME_GPU_FUNC_ARGUMENT(pme),
++                                                 const matrix PME_GPU_FUNC_ARGUMENT(box)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * Get the normal/padded grid dimensions of the real-space PME grid on GPU. Only used in tests.
+@@ -537,9 +537,9 @@ GPU_FUNC_QUALIFIER void pme_gpu_update_input_box(gmx_pme_t*   GPU_FUNC_ARGUMENT(
+  * \param[out] gridSize          Pointer to the grid dimensions to fill in.
+  * \param[out] paddedGridSize    Pointer to the padded grid dimensions to fill in.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_get_real_grid_sizes(const PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu),
+-                                                    gmx::IVec*    GPU_FUNC_ARGUMENT(gridSize),
+-                                                    gmx::IVec* GPU_FUNC_ARGUMENT(paddedGridSize)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_get_real_grid_sizes(const PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                                    gmx::IVec*    PME_GPU_FUNC_ARGUMENT(gridSize),
++                                                    gmx::IVec* PME_GPU_FUNC_ARGUMENT(paddedGridSize)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * (Re-)initializes the PME GPU data at the beginning of the run or on DLB.
+@@ -555,19 +555,19 @@ GPU_FUNC_QUALIFIER void pme_gpu_get_real_grid_sizes(const PmeGpu* GPU_FUNC_ARGUM
+  * Note that the simulation box is needed upon init, but not upon reinit. Passing a box here
+  * is forced by the design of doing initial init via a call to the reinit routine.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_reinit(gmx_pme_t*           GPU_FUNC_ARGUMENT(pme),
+-                                       const DeviceContext* GPU_FUNC_ARGUMENT(deviceContext),
+-                                       const DeviceStream*  GPU_FUNC_ARGUMENT(deviceStream),
+-                                       const PmeGpuProgram* GPU_FUNC_ARGUMENT(pmeGpuProgram),
+-                                       bool                 GPU_FUNC_ARGUMENT(useMdGpuGraph),
+-                                       const matrix         GPU_FUNC_ARGUMENT(box)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_reinit(gmx_pme_t*           PME_GPU_FUNC_ARGUMENT(pme),
++                                       const DeviceContext* PME_GPU_FUNC_ARGUMENT(deviceContext),
++                                       const DeviceStream*  PME_GPU_FUNC_ARGUMENT(deviceStream),
++                                       const PmeGpuProgram* PME_GPU_FUNC_ARGUMENT(pmeGpuProgram),
++                                       bool                 PME_GPU_FUNC_ARGUMENT(useMdGpuGraph),
++                                       const matrix         PME_GPU_FUNC_ARGUMENT(box)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * Destroys the PME GPU data at the end of the run.
+  *
+  * \param[in] pmeGpu     The PME GPU structure.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_destroy(PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu)) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_destroy(PmeGpu* PME_GPU_FUNC_ARGUMENT(pmeGpu)) PME_GPU_FUNC_TERM;
+ 
+ /*! \libinternal \brief
+  * Reallocates the local atoms data (charges, coordinates, etc.). Copies the charges to the GPU.
+@@ -580,10 +580,10 @@ GPU_FUNC_QUALIFIER void pme_gpu_destroy(PmeGpu* GPU_FUNC_ARGUMENT(pmeGpu)) GPU_F
+  * This is a function that should only be called in the beginning of the run and on domain
+  * decomposition. Should be called before the pme_gpu_set_io_ranges.
+  */
+-GPU_FUNC_QUALIFIER void pme_gpu_reinit_atoms(PmeGpu*     GPU_FUNC_ARGUMENT(pmeGpu),
+-                                             int         GPU_FUNC_ARGUMENT(nAtoms),
+-                                             const real* GPU_FUNC_ARGUMENT(chargesA),
+-                                             const real* GPU_FUNC_ARGUMENT(chargesB) = nullptr) GPU_FUNC_TERM;
++PME_GPU_FUNC_QUALIFIER void pme_gpu_reinit_atoms(PmeGpu*     PME_GPU_FUNC_ARGUMENT(pmeGpu),
++                                             int         PME_GPU_FUNC_ARGUMENT(nAtoms),
++                                             const real* PME_GPU_FUNC_ARGUMENT(chargesA),
++                                             const real* PME_GPU_FUNC_ARGUMENT(chargesB) = nullptr) PME_GPU_FUNC_TERM;
+ 
+ /*! \brief
+  * Blocks until PME GPU tasks are completed, and gets the output forces and virial/energy
+@@ -595,10 +595,10 @@ GPU_FUNC_QUALIFIER void pme_gpu_reinit_atoms(PmeGpu*     GPU_FUNC_ARGUMENT(pmeGp
+  * \param[out] wcycle                  The wallclock counter.
+  * \return                             The output forces, energy and virial
+  */
+-GPU_FUNC_QUALIFIER PmeOutput pme_gpu_wait_finish_task(gmx_pme_t* GPU_FUNC_ARGUMENT(pme),
+-                                                      bool GPU_FUNC_ARGUMENT(computeEnergyAndVirial),
+-                                                      real           GPU_FUNC_ARGUMENT(lambdaQ),
+-                                                      gmx_wallcycle* GPU_FUNC_ARGUMENT(wcycle))
+-        GPU_FUNC_TERM_WITH_RETURN(PmeOutput{});
++PME_GPU_FUNC_QUALIFIER PmeOutput pme_gpu_wait_finish_task(gmx_pme_t* PME_GPU_FUNC_ARGUMENT(pme),
++                                                      bool PME_GPU_FUNC_ARGUMENT(computeEnergyAndVirial),
++                                                      real           PME_GPU_FUNC_ARGUMENT(lambdaQ),
++                                                      gmx_wallcycle* PME_GPU_FUNC_ARGUMENT(wcycle))
++        PME_GPU_FUNC_TERM_WITH_RETURN(PmeOutput{});
+ 
+ #endif
+diff --git a/src/gromacs/fft/binary_information.cpp b/src/gromacs/fft/binary_information.cpp
+index 400802d..13d0789 100644
+--- a/src/gromacs/fft/binary_information.cpp
++++ b/src/gromacs/fft/binary_information.cpp
+@@ -177,10 +177,11 @@ std::string gpuFftDescription()
+         else
+         {
+             /* Some SYCL builds have no support for GPU FFT,
+-             * but that's a corner case not intended for general users */
+-            GMX_RELEASE_ASSERT(GMX_GPU_SYCL,
+-                               "Only the SYCL build can function without a GPU FFT library");
+-            return "none / unknown";
++             * but that's a corner case not intended for general users.
++             * The Metal build does not run PME on the GPU yet. */
++            GMX_RELEASE_ASSERT(GMX_GPU_SYCL || GMX_GPU_METAL,
++                               "Only the SYCL and Metal builds can function without a GPU FFT library");
++            return GMX_GPU_METAL ? "none" : "none / unknown";
+         }
+     }
+     else
+diff --git a/src/gromacs/fft/fft5d.cpp b/src/gromacs/fft/fft5d.cpp
+index b977b09..ef1f129 100644
+--- a/src/gromacs/fft/fft5d.cpp
++++ b/src/gromacs/fft/fft5d.cpp
+@@ -136,7 +136,7 @@ static int vmax(const int* a, int s)
+     return max;
+ }
+ 
+-static constexpr bool allocatePmeGpuMixedMode = (GMX_GPU && !GMX_GPU_OPENCL);
++static constexpr bool allocatePmeGpuMixedMode = (GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL);
+ 
+ 
+ /* NxMxK the size of the data
+diff --git a/src/gromacs/gpu_utils/capabilities.h b/src/gromacs/gpu_utils/capabilities.h
+index 88c175f..438a24f 100644
+--- a/src/gromacs/gpu_utils/capabilities.h
++++ b/src/gromacs/gpu_utils/capabilities.h
+@@ -59,34 +59,34 @@ struct GpuConfigurationCapabilities
+     //! Whether this configuration supports running NB free energy kernels on the device
+     static constexpr bool NonbondedFE = Nonbonded && GMX_GPU_CUDA;
+     //! Whether this configuration supports running buffer operation kernels on the device
+-    static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running PME kernels on the device
+-    static constexpr bool Pme = GMX_GPU;
++    static constexpr bool Pme = GMX_GPU && !GMX_GPU_METAL;
+     //! Whether this configuration supports querying device stream for completion of all submitted tasks
+     static constexpr bool StreamQuery = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports using the param lookup table
+     static constexpr bool PmeParamLookupTable = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports PME pipelining
+-    static constexpr bool PmePipelining = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool PmePipelining = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports PME ThreadsPerAtomOrder
+-    static constexpr bool PmeSupportsThreadsPerAtomOrder = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool PmeSupportsThreadsPerAtomOrder = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports PME max gridsize setting
+     static constexpr bool PmeDynamicMaxGridSize = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports PME solve kernels with less than 4 warps
+-    static constexpr bool PmeSolveNeedsAtLeastFourWarps = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool PmeSolveNeedsAtLeastFourWarps = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running FFT kernels on the device
+     static constexpr bool Fft = GMX_GPU
+                                 && (GMX_GPU_FFT_MKL || GMX_GPU_FFT_ROCFFT || GMX_GPU_FFT_HIPFFT
+                                     || GMX_GPU_FFT_BBFFT || GMX_GPU_FFT_ONEMATH || GMX_GPU_FFT_VKFFT
+                                     || GMX_GPU_FFT_CUFFT || GMX_GPU_FFT_CLFFT);
+     //! Whether this configuration supports running bonded kernels on the device
+-    static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running update+LINCS+SETTLE kernels on the device
+-    static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running the direct GPU communication path with thread-MPI
+     static constexpr bool ThreadMpiDirectComm = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports running the direct GPU communication path with library-MPI
+-    static constexpr bool LibraryMpiDirectComm = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool LibraryMpiDirectComm = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running the direct GPU communication path for the current build type
+     static constexpr bool MpiDirectComm =
+             (GMX_THREAD_MPI && ThreadMpiDirectComm) || (GMX_LIB_MPI && LibraryMpiDirectComm);
+diff --git a/src/gromacs/gpu_utils/gpu_macros.h b/src/gromacs/gpu_utils/gpu_macros.h
+index 439a8e3..67717f8 100644
+--- a/src/gromacs/gpu_utils/gpu_macros.h
++++ b/src/gromacs/gpu_utils/gpu_macros.h
+@@ -64,6 +64,10 @@
+ #    define GPU_FUNC_ARGUMENT REAL_FUNC_ARGUMENT
+ #    define GPU_FUNC_TERM REAL_FUNC_TERM
+ #    define GPU_FUNC_TERM_WITH_RETURN(arg) REAL_FUNC_TERM_WITH_RETURN(arg)
++#    define PME_GPU_FUNC_QUALIFIER REAL_FUNC_QUALIFIER
++#    define PME_GPU_FUNC_ARGUMENT REAL_FUNC_ARGUMENT
++#    define PME_GPU_FUNC_TERM REAL_FUNC_TERM
++#    define PME_GPU_FUNC_TERM_WITH_RETURN(arg) REAL_FUNC_TERM_WITH_RETURN(arg)
+ #    define CUDA_HIP_FUNC_QUALIFIER REAL_FUNC_QUALIFIER
+ #    define CUDA_HIP_FUNC_ARGUMENT REAL_FUNC_ARGUMENT
+ #    define CUDA_HIP_FUNC_TERM REAL_FUNC_TERM
+@@ -92,6 +96,19 @@
+ #        define GPU_FUNC_TERM_WITH_RETURN(arg) NULL_FUNC_TERM_WITH_RETURN(arg)
+ #    endif
+ 
++/* PME on the GPU: all GPU backends except Metal (which does not implement it yet) */
++#    if GMX_GPU && !GMX_GPU_METAL
++#        define PME_GPU_FUNC_QUALIFIER REAL_FUNC_QUALIFIER
++#        define PME_GPU_FUNC_ARGUMENT REAL_FUNC_ARGUMENT
++#        define PME_GPU_FUNC_TERM REAL_FUNC_TERM
++#        define PME_GPU_FUNC_TERM_WITH_RETURN(arg) REAL_FUNC_TERM_WITH_RETURN(arg)
++#    else
++#        define PME_GPU_FUNC_QUALIFIER NULL_FUNC_QUALIFIER
++#        define PME_GPU_FUNC_ARGUMENT NULL_FUNC_ARGUMENT
++#        define PME_GPU_FUNC_TERM NULL_FUNC_TERM
++#        define PME_GPU_FUNC_TERM_WITH_RETURN(arg) NULL_FUNC_TERM_WITH_RETURN(arg)
++#    endif
++
+ /* Enable and disable platform-specific function implementations */
+ #    if GMX_GPU_OPENCL
+ #        define OPENCL_FUNC_QUALIFIER REAL_FUNC_QUALIFIER
+diff --git a/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp b/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
+index 112e670..78f6160 100644
+--- a/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
++++ b/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
+@@ -149,7 +149,7 @@ bool inputSupportsListedForcesGpu(const t_inputrec& ir, const gmx_mtop_t& mtop,
+     return errorReasons.isEmpty();
+ }
+ 
+-#if !GMX_GPU || GMX_GPU_OPENCL
++#if !GMX_GPU || GMX_GPU_OPENCL || GMX_GPU_METAL
+ 
+ class ListedForcesGpu::Impl
+ {
+@@ -199,6 +199,6 @@ void ListedForcesGpu::waitAccumulateEnergyTerms(gmx_enerdata_t* /* enerd */) {}
+ 
+ void ListedForcesGpu::clearEnergies() {}
+ 
+-#endif // !GMX_GPU || GMX_GPU_OPENCL
++#endif // !GMX_GPU || GMX_GPU_OPENCL || GMX_GPU_METAL
+ 
+ } // namespace gmx

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Configure, build and install GROMACS for macOS / Apple Silicon.
 #
-#   scripts/build.sh [--prefix DIR] [--jobs N] [--double] [--mpi] [--opencl] [--tests]
+#   scripts/build.sh [--prefix DIR] [--jobs N] [--double] [--mpi] [--metal] [--opencl] [--tests]
 #
+# --metal builds the gromacs-macos Metal GPU backend (short-range non-bonded on the GPU).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-PREFIX="$ROOT/install"
+PREFIX=""
 JOBS="$(sysctl -n hw.ncpu)"
 VARIANT="mixed"
 EXTRA=()
@@ -19,14 +20,22 @@ while [[ $# -gt 0 ]]; do
     --double) EXTRA+=(-DGMX_DOUBLE=ON); VARIANT="$VARIANT-double"; shift ;;
     --mpi)    EXTRA+=(-DGMX_MPI=ON -DGMX_THREAD_MPI=OFF
                       -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx); VARIANT="$VARIANT-mpi"; shift ;;
-    --opencl) EXTRA+=(-DGMX_GPU=OpenCL); VARIANT="$VARIANT-opencl"; shift ;;  # experimental on Apple GPUs
+    --metal)  EXTRA+=(-DGMX_GPU=Metal -DGMX_GPU_FFT_LIBRARY=none); VARIANT="$VARIANT-metal"; shift ;;  # gromacs-macos Metal backend
+    --opencl) EXTRA+=(-DGMX_GPU=OpenCL); VARIANT="$VARIANT-opencl"; shift ;;  # upstream, deprecated
     --tests)  RUN_TESTS=1; EXTRA+=(-DGMX_BUILD_UNITTESTS=ON -DBUILD_TESTING=ON); shift ;;
-    -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
 [[ -f "$ROOT/gromacs/CMakeLists.txt" ]] || { echo "Run scripts/bootstrap.sh first." >&2; exit 1; }
+
+# Each variant installs into its own prefix unless --prefix is given:
+# install/ for the default CPU build, install-<variant>/ otherwise (e.g. install-metal/).
+if [[ -z "$PREFIX" ]]; then
+  SUFFIX="${VARIANT#mixed}"
+  PREFIX="$ROOT/install${SUFFIX}"
+fi
 
 BREW="$(brew --prefix)"
 OMP="$(brew --prefix libomp)"
