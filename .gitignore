@@ -2,3 +2,4 @@ build/
 install/
 *.xcodeproj/
 .DS_Store
+install-*/

@@ -6,8 +6,8 @@ backend** being developed against upstream GROMACS.
 | Part | What it is | State |
 |---|---|---|
 | **Build kit** (`scripts/`, `cmake/`) | Builds upstream GROMACS for Apple Silicon: ARM NEON SIMD kernels, OpenMP through Homebrew's libomp, FFTW, Accelerate, thread-MPI or Open MPI | works |
-| **Metal backend** (`metal/`) | A GPU compute backend for Apple GPUs, validated kernel by kernel against a CPU reference | phase 1: GROMACS-layout cluster-pair kernels (RF/Ewald, LJ cut/LJ-PME, exclusions, rolling pruning), not yet inside `mdrun` |
-| **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | series empty so far |
+| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 2: `mdrun -nb gpu` runs short-range non-bonded on the GPU, 2.8× faster than CPU-only at 97k atoms; PME, bonded and update still on the CPU |
+| **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | 4 patches (the Metal backend) |
 
 ## Quick start (CPU build)
 
@@ -25,16 +25,33 @@ scripts/bench.sh              # synthetic nonbonded benchmark
 
 | Flag | Effect |
 |---|---|
-| `--prefix DIR` | install location (default `./install`) |
+| `--prefix DIR` | install location (default `./install`, or `./install-<variant>` for `--metal`, `--double`, …) |
 | `--jobs N` | parallel build jobs |
 | `--double` | double-precision build |
 | `--mpi` | real MPI (Open MPI, `WITH_MPI=1 scripts/bootstrap.sh`) instead of thread-MPI |
+| `--metal` | the Metal GPU backend (installs to `./install-metal`) |
 | `--opencl` | GROMACS' OpenCL GPU path; experimental, Apple has deprecated OpenCL |
 | `--tests` | build and run GROMACS' fast unit tests |
 
 Requirements: macOS on Apple Silicon, Xcode command line tools, Homebrew.
 
 ## Metal backend
+
+Inside GROMACS:
+
+```bash
+scripts/bootstrap.sh          # applies patches/ onto gromacs/
+scripts/build.sh --metal      # GMX_GPU=Metal, installs to ./install-metal
+install-metal/bin/gmx mdrun -s topol.tpr -nb gpu
+scripts/validate-metal.sh     # every kernel flavour vs the CPU kernels
+```
+
+The validation script compares each non-bonded flavour inside `mdrun`:
+Ewald, RF, cut-off, twin cut-off, force switch, potential switch, LJ-PME,
+and the LB combination rule. Energies agree with the CPU kernels to 1e-5
+and pressure to 0.2 bar.
+
+The standalone kernel library and its tests:
 
 ```bash
 cmake -S metal -B build/metal
@@ -49,8 +66,8 @@ about 1e-6. `build/metal/bench_nbnxm 32000` times them: about 1 ms per force
 evaluation for 96,000 atoms with Ewald real-space electrostatics (the
 reciprocal-space PME part comes in phase 3).
 
-The roadmap (`GMX_GPU=Metal` inside `mdrun`, PME with VkFFT's Metal
-backend, GPU update and constraints) is in
+The roadmap (PME with VkFFT's Metal backend, then GPU update and
+constraints) is in
 [docs/metal-backend.md](docs/metal-backend.md).
 
 ## Working on the fork

@@ -1,0 +1,1140 @@
+From 2f6898f75c01b69da013885d96f1a883177bb3b9 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:23:08 +0530
+Subject: [PATCH 3/4] nbnxm: Metal non-bonded and pruning kernels
+
+Port of the OpenCL NBNXM kernels to the Metal Shading Language, with
+flavours selected by function constants: plain cut-off, reaction-field and
+analytical Ewald electrostatics (tabulated Ewald maps to analytical), twin
+cut-off, LJ cut-off with geometric/LB combination rules, force and potential
+switch, LJ-PME with geometric/LB grids, energies, fused pruning and the
+first-pass/rolling prune-only kernel. Host code mirrors nbnxm_ocl.cpp.
+Free-energy kernels and GPU buffer operations are not implemented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/nbnxm/CMakeLists.txt              |   5 +
+ src/gromacs/nbnxm/gpu_common.h                |   4 +
+ src/gromacs/nbnxm/gpu_types_common.h          |   4 +
+ src/gromacs/nbnxm/metal/CMakeLists.txt        |  14 +
+ src/gromacs/nbnxm/metal/nbnxm_metal.cpp       | 349 ++++++++++++
+ .../nbnxm/metal/nbnxm_metal_kernels.metal     | 512 ++++++++++++++++++
+ src/gromacs/nbnxm/metal/nbnxm_metal_types.h   | 123 +++++
+ src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp    |   2 +
+ src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp     |   4 +
+ src/gromacs/nbnxm/pairlist.h                  |   2 +-
+ 10 files changed, 1018 insertions(+), 1 deletion(-)
+ create mode 100644 src/gromacs/nbnxm/metal/CMakeLists.txt
+ create mode 100644 src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+ create mode 100644 src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+ create mode 100644 src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+
+diff --git a/src/gromacs/nbnxm/CMakeLists.txt b/src/gromacs/nbnxm/CMakeLists.txt
+index 18fe63e..fdf90ca 100644
+--- a/src/gromacs/nbnxm/CMakeLists.txt
++++ b/src/gromacs/nbnxm/CMakeLists.txt
+@@ -87,6 +87,11 @@ if(GMX_GPU_OPENCL)
+     gmx_add_libgromacs_sources(nbnxm_gpu_data_mgmt.cpp nbnxm_gpu_buffer_ops.cpp)
+ endif()
+ 
++if(GMX_GPU_METAL)
++    add_subdirectory(metal)
++    gmx_add_libgromacs_sources(nbnxm_gpu_data_mgmt.cpp nbnxm_gpu_buffer_ops.cpp)
++endif()
++
+ if(GMX_GPU_SYCL)
+     add_subdirectory(sycl)
+     gmx_add_libgromacs_sources(nbnxm_gpu_data_mgmt.cpp nbnxm_gpu_buffer_ops.cpp)
+diff --git a/src/gromacs/nbnxm/gpu_common.h b/src/gromacs/nbnxm/gpu_common.h
+index f6eddaf..ef2057a 100644
+--- a/src/gromacs/nbnxm/gpu_common.h
++++ b/src/gromacs/nbnxm/gpu_common.h
+@@ -54,6 +54,10 @@
+ #    include "opencl/nbnxm_ocl_types.h"
+ #endif
+ 
++#if GMX_GPU_METAL
++#    include "metal/nbnxm_metal_types.h"
++#endif
++
+ #if GMX_GPU_SYCL
+ #    include "sycl/nbnxm_sycl_types.h"
+ 
+diff --git a/src/gromacs/nbnxm/gpu_types_common.h b/src/gromacs/nbnxm/gpu_types_common.h
+index 7ff1064..d0cd2e3 100644
+--- a/src/gromacs/nbnxm/gpu_types_common.h
++++ b/src/gromacs/nbnxm/gpu_types_common.h
+@@ -68,6 +68,10 @@
+ #    include "gromacs/gpu_utils/gpuregiontimer_hip.h"
+ #endif
+ 
++#if GMX_GPU_METAL
++#    include "gromacs/gpu_utils/gpuregiontimer_metal.h"
++#endif
++
+ namespace gmx
+ {
+ 
+diff --git a/src/gromacs/nbnxm/metal/CMakeLists.txt b/src/gromacs/nbnxm/metal/CMakeLists.txt
+new file mode 100644
+index 0000000..f198f92
+--- /dev/null
++++ b/src/gromacs/nbnxm/metal/CMakeLists.txt
+@@ -0,0 +1,14 @@
++#
++# This file is part of the GROMACS molecular simulation package.
++#
++# SPDX-License-Identifier: LGPL-2.1-or-later
++#
++
++if(GMX_GPU_METAL)
++    file(GLOB METAL_NB_SOURCES *.cpp)
++    set(NBNXM_SOURCES ${NBNXM_SOURCES} ${METAL_NB_SOURCES} PARENT_SCOPE)
++    # The kernels are compiled at run time from source embedded in libgromacs.
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/nbnxm_metal_kernels.metal
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/nbnxm_metal_kernels_source.h
++                           c_nbnxmMetalKernelSource)
++endif()
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+new file mode 100644
+index 0000000..7173a9b
+--- /dev/null
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+@@ -0,0 +1,349 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Metal non-bonded kernel launches and platform-specific data management.
++ *
++ *  The launch logic mirrors the OpenCL implementation (nbnxm_ocl.cpp).
++ *
++ *  \ingroup module_nbnxm
++ */
++#include "gmxpre.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <iterator>
++#include <string>
++
++#include "gromacs/gpu_utils/device_context.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/hardware/device_information.h"
++#include "gromacs/hardware/device_management.h"
++#include "gromacs/mdtypes/simulation_workload.h"
++#include "gromacs/nbnxm/gpu_common.h"
++#include "gromacs/nbnxm/gpu_data_mgmt.h"
++#include "gromacs/nbnxm/nbnxm_gpu.h"
++#include "gromacs/nbnxm/nbnxm_gpu_buffer_ops_internal.h"
++#include "gromacs/nbnxm/nbnxm_gpu_data_mgmt.h"
++#include "gromacs/utility/exceptions.h"
++#include "gromacs/utility/fatalerror.h"
++#include "gromacs/utility/gmxassert.h"
++
++#include "nbnxm_metal_kernels_source.h" // generated: c_nbnxmMetalKernelSource
++#include "nbnxm_metal_types.h"
++
++namespace gmx
++{
++
++namespace
++{
++
++constexpr int c_threadsPerBlock = 64; // 8x8: one i-cluster x one j-cluster
++
++//! Kernel electrostatics flavour (0 = cut-off, 1 = RF, 2 = analytical Ewald).
++int elecFlavour(ElecType e)
++{
++    switch (e)
++    {
++        case ElecType::Cut: return 0;
++        case ElecType::RF: return 1;
++        case ElecType::EwaldTab:
++        case ElecType::EwaldTabTwin:
++        case ElecType::EwaldAna:
++        case ElecType::EwaldAnaTwin: return 2;
++        default: GMX_THROW(NotImplementedError("Unsupported electrostatics type for the Metal backend"));
++    }
++}
++
++bool isTwinCut(ElecType e)
++{
++    return e == ElecType::EwaldTabTwin || e == ElecType::EwaldAnaTwin;
++}
++
++void* getPipeline(NbnxmGpu* nb, bool pruneOnly, int elec, int vdw, bool twin, bool energies, bool prune, bool freshList)
++{
++    const int key = pruneOnly ? (1 << 20) | int(freshList)
++                              : elec | (vdw << 2) | (int(twin) << 6) | (int(energies) << 7) | (int(prune) << 8);
++    auto it = nb->pipelines.find(key);
++    if (it != nb->pipelines.end())
++    {
++        return it->second;
++    }
++    const metal::FunctionConstant constants[] = {
++        { 0, false, elec },   { 1, false, vdw },         { 2, true, int(twin) },
++        { 3, true, int(energies) }, { 4, true, int(prune) }, { 5, true, int(freshList) },
++    };
++    void* pso = metal::makePipeline(nb->library,
++                                    pruneOnly ? "nbnxm_prune" : "nbnxm_kernel",
++                                    constants,
++                                    std::size(constants),
++                                    32,
++                                    c_threadsPerBlock);
++    nb->pipelines[key] = pso;
++    return pso;
++}
++
++MetalNbParams fillParams(const NbnxmGpu* nb, const NBParamGpu* nbp)
++{
++    MetalNbParams p{};
++    p.numTypes           = nb->atdat->numTypes;
++    p.epsfac             = nbp->epsfac;
++    p.cRf                = nbp->c_rf;
++    p.twoKrf             = nbp->two_k_rf;
++    p.ewaldBeta          = nbp->ewald_beta;
++    p.shEwald            = nbp->sh_ewald;
++    p.shLJEwald          = nbp->sh_lj_ewald;
++    p.ewaldCoeffLJ       = nbp->ewaldcoeff_lj;
++    p.rcoulombSq         = nbp->rcoulomb_sq;
++    p.rvdwSq             = nbp->rvdw_sq;
++    p.rvdwSwitch         = nbp->rvdw_switch;
++    p.rlistOuterSq       = nbp->rlistOuter_sq;
++    p.rlistInnerSq       = nbp->rlistInner_sq;
++    p.dispersionShift[0] = nbp->dispersion_shift.c2;
++    p.dispersionShift[1] = nbp->dispersion_shift.c3;
++    p.dispersionShift[2] = nbp->dispersion_shift.cpot;
++    p.repulsionShift[0]  = nbp->repulsion_shift.c2;
++    p.repulsionShift[1]  = nbp->repulsion_shift.c3;
++    p.repulsionShift[2]  = nbp->repulsion_shift.cpot;
++    p.vdwSwitch[0]       = nbp->vdw_switch.c3;
++    p.vdwSwitch[1]       = nbp->vdw_switch.c4;
++    p.vdwSwitch[2]       = nbp->vdw_switch.c5;
++    return p;
++}
++
++//! A buffer kernel argument; unset optional buffers are bound to \p fallback.
++template<typename T, typename U>
++metal::KernelArg buf(const DeviceBuffer<T>& b, const DeviceBuffer<U>& fallback)
++{
++    return { b ? b.handle() : fallback.handle(), nullptr, 0 };
++}
++
++template<typename T>
++metal::KernelArg buf(const DeviceBuffer<T>& b)
++{
++    GMX_ASSERT(b, "Kernel buffer argument not allocated");
++    return { b.handle(), nullptr, 0 };
++}
++
++template<typename T>
++metal::KernelArg bytes(const T& v)
++{
++    return { nullptr, &v, sizeof(T) };
++}
++
++} // namespace
++
++void gpu_launch_kernel_pruneonly(NbnxmGpu* nb, const InteractionLocality iloc, const int numParts)
++{
++    NBAtomDataGpu*      adat         = nb->atdat;
++    NBParamGpu*         nbp          = nb->nbparam;
++    auto*               plist        = nb->plist[iloc].get();
++    GpuTimers*          timers       = nb->timers;
++    const DeviceStream& deviceStream = *nb->deviceStreams[iloc];
++    const bool          bDoTime      = nb->bDoTime;
++
++    if (plist->haveFreshList)
++    {
++        GMX_ASSERT(numParts == 1, "With first pruning we expect 1 part");
++        // Set rollingPruningNumParts to signal that it is not set
++        plist->rollingPruningNumParts = 0;
++        plist->rollingPruningPart     = 0;
++    }
++    else
++    {
++        if (plist->rollingPruningNumParts == 0)
++        {
++            plist->rollingPruningNumParts = numParts;
++        }
++        else
++        {
++            GMX_ASSERT(numParts == plist->rollingPruningNumParts,
++                       "It is not allowed to change numParts in between list generation steps");
++        }
++    }
++
++    // Use a local variable for part and update in plist, so we can return here
++    // without duplicating the part increment code.
++    const int part = plist->rollingPruningPart;
++    plist->rollingPruningPart++;
++    if (plist->rollingPruningPart >= plist->rollingPruningNumParts)
++    {
++        plist->rollingPruningPart = 0;
++    }
++
++    // Compute the number of list entries to prune in this pass
++    const int numSciInPart = (plist->numSci - part + numParts - 1) / numParts;
++
++    // Don't launch the kernel if there is no work to do
++    if (numSciInPart <= 0)
++    {
++        plist->haveFreshList = false;
++        return;
++    }
++
++    GpuRegionTimer* timer = nullptr;
++    if (bDoTime)
++    {
++        timer = &(plist->haveFreshList ? timers->interaction[iloc].prune_k
++                                       : timers->interaction[iloc].rollingPrune_k);
++        timer->openTimingRegion(deviceStream);
++    }
++
++    MetalNbParams params = fillParams(nb, nbp);
++    params.numParts      = numParts;
++    params.part          = part;
++    params.numSci        = plist->numSci;
++
++    const metal::KernelArg args[] = {
++        buf(adat->xq),       buf(adat->shiftVec), buf(plist->sci),
++        buf(plist->cjPacked), buf(plist->imask),   bytes(params),
++    };
++    metal::dispatch(deviceStream.stream(),
++                    getPipeline(nb, true, 0, 0, false, false, false, plist->haveFreshList),
++                    args,
++                    std::size(args),
++                    numSciInPart,
++                    c_threadsPerBlock,
++                    bDoTime ? timer->fetchNextEvent() : nullptr);
++
++    if (plist->haveFreshList)
++    {
++        plist->haveFreshList = false;
++        // Mark that pruning has been done
++        nb->timers->interaction[iloc].didPrune = true;
++    }
++    else
++    {
++        // Mark that rolling pruning has been done
++        nb->timers->interaction[iloc].didRollingPrune = true;
++    }
++
++    if (bDoTime)
++    {
++        timer->closeTimingRegion(deviceStream);
++    }
++}
++
++void gpu_launch_kernel(NbnxmGpu* nb, const StepWorkload& stepWork, const InteractionLocality iloc)
++{
++    NBAtomDataGpu*      adat         = nb->atdat;
++    NBParamGpu*         nbp          = nb->nbparam;
++    auto*               plist        = nb->plist[iloc].get();
++    GpuTimers*          timers       = nb->timers;
++    const DeviceStream& deviceStream = *nb->deviceStreams[iloc];
++    const bool          bDoTime      = nb->bDoTime;
++
++    // Don't launch the non-local kernel if there is no work to do; see the OpenCL version.
++    if (canSkipNonbondedWork(*nb, iloc))
++    {
++        plist->haveFreshList = false;
++        return;
++    }
++
++    if (nbp->useDynamicPruning && plist->haveFreshList)
++    {
++        // Prunes for rlistOuter and rlistInner, sets plist->haveFreshList=false
++        gpu_launch_kernel_pruneonly(nb, iloc, 1);
++    }
++
++    if (plist->numSci == 0)
++    {
++        return;
++    }
++
++    if (bDoTime)
++    {
++        timers->interaction[iloc].nb_k.openTimingRegion(deviceStream);
++    }
++
++    MetalNbParams params = fillParams(nb, nbp);
++    params.calcFshift    = int(stepWork.computeVirial);
++
++    const bool doPrune = plist->haveFreshList && !nb->timers->interaction[iloc].didPrune;
++
++    void* pso = getPipeline(nb,
++                            false,
++                            elecFlavour(nbp->elecType),
++                            static_cast<int>(nbp->vdwType),
++                            isTwinCut(nbp->elecType),
++                            stepWork.computeEnergy,
++                            doPrune,
++                            false);
++    // Unused optional bindings must still be valid buffers; xq stands in for them.
++    const metal::KernelArg args[] = {
++        buf(adat->xq),
++        buf(adat->f),
++        buf(adat->eLJ),
++        buf(adat->eElec),
++        buf(adat->fShift),
++        buf(adat->atomTypes, adat->xq),
++        buf(adat->ljComb, adat->xq),
++        buf(adat->shiftVec),
++        buf(nbp->nbfp, adat->xq),
++        buf(nbp->nbfp_comb, adat->xq),
++        buf(plist->sci),
++        buf(plist->cjPacked),
++        buf(plist->excl),
++        bytes(params),
++    };
++    metal::dispatch(deviceStream.stream(),
++                    pso,
++                    args,
++                    std::size(args),
++                    plist->numSci,
++                    c_threadsPerBlock,
++                    bDoTime ? timers->interaction[iloc].nb_k.fetchNextEvent() : nullptr);
++
++    if (bDoTime)
++    {
++        timers->interaction[iloc].nb_k.closeTimingRegion(deviceStream);
++    }
++}
++
++[[noreturn]] void gpu_launch_free_energy_kernel(NbnxmGpu gmx_unused*                 nb,
++                                                const SimulationWorkload gmx_unused& simulationWork,
++                                                const StepWorkload gmx_unused&       stepWork,
++                                                const InteractionLocality gmx_unused iloc)
++{
++    GMX_THROW(NotImplementedError("Free-energy non-bonded kernels are not implemented for Metal."));
++}
++
++void gpu_init_platform_specific(NbnxmGpu* nb)
++{
++    nb->library = metal::compileLibrary(c_nbnxmMetalKernelSource);
++    // Build the prune pipelines up front so their compile time does not land in a timed step.
++    getPipeline(nb, true, 0, 0, false, false, false, true);
++    getPipeline(nb, true, 0, 0, false, false, false, false);
++}
++
++void gpu_free_platform_specific(NbnxmGpu* nb)
++{
++    for (auto& entry : nb->pipelines)
++    {
++        metal::releaseObject(entry.second);
++    }
++    nb->pipelines.clear();
++    metal::releaseObject(nb->library);
++    nb->library = nullptr;
++}
++
++int gpu_min_ci_balanced(NbnxmGpu* nb)
++{
++    // Same balancing factor as the OpenCL backend, per GPU core.
++    constexpr int c_minCiBalancedFactor = 50;
++    return nb != nullptr ? c_minCiBalancedFactor * nb->deviceContext_->deviceInfo().compute_units : 0;
++}
++
++void launchNbnxmKernelTransformXToXq(const Grid& /* grid */,
++                                     NbnxmGpu* /* nb */,
++                                     DeviceBuffer<Float3> /* d_x */,
++                                     const DeviceStream& /* deviceStream */,
++                                     unsigned int /* numColumnsMax */,
++                                     int /* gridId */)
++{
++    GMX_RELEASE_ASSERT(false, "NBNXM buffer ops are not supported with Metal");
++}
++
++} // namespace gmx
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+new file mode 100644
+index 0000000..5298f51
+--- /dev/null
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+@@ -0,0 +1,512 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Metal NBNXM non-bonded and pruning kernels.
++ *
++ *  Port of the OpenCL kernels (nbnxm_ocl_kernel.clh, nbnxm_ocl_kernel_pruneonly.clh).
++ *  One threadgroup of 8x8 = 64 threads handles one i-super-cluster entry; it is
++ *  made of two 32-wide SIMD-groups, each handling one half of every j-cluster,
++ *  matching the two "warps" of the CUDA/OpenCL kernels and the pair-list split.
++ *  Kernel flavours are selected with function constants instead of macros.
++ *
++ *  The source is embedded in libgromacs and compiled at run time.
++ *
++ *  \ingroup module_nbnxm
++ */
++#include <metal_stdlib>
++using namespace metal;
++
++// Electrostatics: 0 = plain cut-off, 1 = reaction-field, 2 = Ewald (analytical)
++constant int  kElec          [[function_constant(0)]];
++// VdW: 0 = cut-off, 1 = cut-off geometric comb., 2 = cut-off LB comb., 3 = force switch,
++//      4 = potential switch, 5 = LJ-Ewald geometric, 6 = LJ-Ewald LB
++constant int  kVdw           [[function_constant(1)]];
++constant bool kVdwCutoffCheck [[function_constant(2)]]; // twin cut-off (rvdw < rcoulomb)
++constant bool kCalcEnergies  [[function_constant(3)]];
++constant bool kPrune         [[function_constant(4)]]; // fused prune against rlistOuter
++constant bool kFreshList     [[function_constant(5)]]; // prune-only kernel: first pass
++
++constant constexpr int   c_clSize          = 8;
++constant constexpr int   c_numClPerSupercl = 8;
++constant constexpr int   c_jGroupSize      = 4;
++constant constexpr int   c_centralShift    = 22;
++constant constexpr float c_minDist2        = 3.82e-07f; // c_nbnxnMinDistanceSquared
++constant constexpr uint  c_superClMask     = (1u << c_numClPerSupercl) - 1u;
++constant constexpr float c_oneSixth        = 0.16666667f;
++constant constexpr float c_oneTwelfth      = 0.08333333f;
++constant constexpr float c_1SqrtPi         = 0.564189583547756f;
++
++constant bool c_ljComb     = (kVdw == 1 || kVdw == 2);
++constant bool c_ljCombLB   = (kVdw == 2);
++constant bool c_ljEwald    = (kVdw == 5 || kVdw == 6);
++constant bool c_ljFSwitch  = (kVdw == 3);
++constant bool c_ljPSwitch  = (kVdw == 4);
++// Exclusion forces/energies are computed with Ewald (elec/vdw) and RF; cut-off only has energy terms.
++constant bool c_exclusionForces = (kElec != 0) || c_ljEwald || kCalcEnergies;
++
++struct Sci      { int sci; int shift; int cjPackedBegin; int cjPackedEnd; };
++struct ImEi     { uint imask; int exclInd; };
++struct CjPacked { int cj[4]; ImEi imei[2]; };
++struct Excl     { uint pair[32]; };
++
++struct ShiftConsts  { float c2; float c3; float cpot; };
++struct SwitchConsts { float c3; float c4; float c5; };
++
++//! Must match MetalNbParams in nbnxm_metal_types.h.
++struct NbParams
++{
++    int          numTypes;
++    float        epsfac;
++    float        cRf;
++    float        twoKrf;
++    float        ewaldBeta;
++    float        shEwald;
++    float        shLJEwald;
++    float        ewaldCoeffLJ;
++    float        rcoulombSq;
++    float        rvdwSq;
++    float        rvdwSwitch;
++    float        rlistOuterSq;
++    float        rlistInnerSq;
++    ShiftConsts  dispersionShift;
++    ShiftConsts  repulsionShift;
++    SwitchConsts vdwSwitch;
++    int          calcFshift;
++    int          numParts;
++    int          part;
++    int          numSci;
++};
++
++// Analytical Ewald force correction, from GROMACS pmecorrF().
++static inline float pmecorrF(float z2)
++{
++    const float FN6 = -1.7357322914161492954e-8f;
++    const float FN5 = 1.4703624142580877519e-6f;
++    const float FN4 = -0.000053401640219807709149f;
++    const float FN3 = 0.0010054721316683106153f;
++    const float FN2 = -0.019278317264888380590f;
++    const float FN1 = 0.069670166153766424023f;
++    const float FN0 = -0.75225204789749321333f;
++    const float FD4 = 0.0011193462567257629232f;
++    const float FD3 = 0.014866955030185295499f;
++    const float FD2 = 0.11583842382862377919f;
++    const float FD1 = 0.50736591960530292870f;
++    const float FD0 = 1.0f;
++
++    const float z4 = z2 * z2;
++    float polyFD0 = FD4 * z4 + FD2;
++    float polyFD1 = FD3 * z4 + FD1;
++    polyFD0       = polyFD0 * z4 + FD0;
++    polyFD0       = polyFD1 * z2 + polyFD0;
++    polyFD0       = 1.0f / polyFD0;
++
++    float polyFN0 = FN6 * z4 + FN4;
++    float polyFN1 = FN5 * z4 + FN3;
++    polyFN0       = polyFN0 * z4 + FN2;
++    polyFN1       = polyFN1 * z4 + FN1;
++    polyFN0       = polyFN0 * z4 + FN0;
++    polyFN0       = polyFN1 * z2 + polyFN0;
++    return polyFN0 * polyFD0;
++}
++
++// erfc for x >= 0 with fractional error < 1.2e-7 (Chebyshev fit); MSL has no erf/erfc.
++static inline float erfcPos(float x)
++{
++    const float t = 1.0f / (1.0f + 0.5f * x);
++    return t * exp(-x * x - 1.26551223f
++                   + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f
++                   + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f
++                   + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
++}
++
++static inline float3 reduceOverTidxj(float3 v)
++{
++    // lanes with equal tidxi are 8 apart inside a 32-wide SIMD-group
++    v.x += simd_shuffle_xor(v.x, 8);  v.y += simd_shuffle_xor(v.y, 8);  v.z += simd_shuffle_xor(v.z, 8);
++    v.x += simd_shuffle_xor(v.x, 16); v.y += simd_shuffle_xor(v.y, 16); v.z += simd_shuffle_xor(v.z, 16);
++    return v;
++}
++
++static inline float3 reduceOverTidxi(float3 v)
++{
++    // the 8 lanes of one tidxj are contiguous
++    for (ushort o = 1; o < 8; o <<= 1)
++    {
++        v.x += simd_shuffle_xor(v.x, o); v.y += simd_shuffle_xor(v.y, o); v.z += simd_shuffle_xor(v.z, o);
++    }
++    return v;
++}
++
++static inline void atomicAdd3(device atomic_float* f, int a, float3 v)
++{
++    atomic_fetch_add_explicit(&f[3 * a],     v.x, memory_order_relaxed);
++    atomic_fetch_add_explicit(&f[3 * a + 1], v.y, memory_order_relaxed);
++    atomic_fetch_add_explicit(&f[3 * a + 2], v.z, memory_order_relaxed);
++}
++
++static inline float3 loadShift(device const float* shiftVec, int s)
++{
++    return float3(shiftVec[3 * s], shiftVec[3 * s + 1], shiftVec[3 * s + 2]);
++}
++
++kernel void nbnxm_kernel(device const float4*   xq        [[buffer(0)]],
++                         device atomic_float*   f         [[buffer(1)]],
++                         device atomic_float*   eLJ       [[buffer(2)]],
++                         device atomic_float*   eElec     [[buffer(3)]],
++                         device atomic_float*   fShift    [[buffer(4)]],
++                         device const int*      atomTypes [[buffer(5)]],
++                         device const float2*   ljComb    [[buffer(6)]],
++                         device const float*    shiftVec  [[buffer(7)]],
++                         device const float2*   nbfp      [[buffer(8)]],  // (6*C6, 12*C12)
++                         device const float2*   nbfpComb  [[buffer(9)]],
++                         device const Sci*      plSci     [[buffer(10)]],
++                         device CjPacked*       plCj      [[buffer(11)]],
++                         device const Excl*     excl      [[buffer(12)]],
++                         constant NbParams&     nbp       [[buffer(13)]],
++                         uint  bidx  [[threadgroup_position_in_grid]],
++                         uint  tidx  [[thread_index_in_threadgroup]],
++                         uint  lane  [[thread_index_in_simdgroup]],
++                         uint  widx  [[simdgroup_index_in_threadgroup]])
++{
++    threadgroup float4 xqib[c_numClPerSupercl * c_clSize];
++    threadgroup int    atib[c_numClPerSupercl * c_clSize];
++    threadgroup float2 ljcpib[c_numClPerSupercl * c_clSize];
++
++    const int tidxi = tidx % c_clSize;
++    const int tidxj = tidx / c_clSize;
++
++    const Sci nbSci = plSci[bidx];
++    const int sci   = nbSci.sci;
++
++    {
++        // tidx == (i-cluster within super-cluster) * 8 + tidxi
++        const int ai    = sci * c_numClPerSupercl * c_clSize + tidx;
++        float4    xqbuf = xq[ai];
++        xqbuf.xyz += loadShift(shiftVec, nbSci.shift);
++        xqbuf.w *= nbp.epsfac;
++        xqib[tidx] = xqbuf;
++        if (c_ljComb)
++        {
++            ljcpib[tidx] = ljComb[ai];
++        }
++        else
++        {
++            atib[tidx] = atomTypes[ai];
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float3 fci[c_numClPerSupercl];
++    for (int i = 0; i < c_numClPerSupercl; i++) { fci[i] = 0.0f; }
++
++    const float lje2   = nbp.ewaldCoeffLJ * nbp.ewaldCoeffLJ;
++    const float lje6_6 = lje2 * lje2 * lje2 * c_oneSixth;
++    const float beta2  = nbp.ewaldBeta * nbp.ewaldBeta;
++    const float beta3  = beta2 * nbp.ewaldBeta;
++
++    float eLj = 0.0f;
++    float eEl = 0.0f;
++
++    if (kCalcEnergies && c_exclusionForces && nbSci.shift == c_centralShift
++        && plCj[nbSci.cjPackedBegin].cj[0] == sci * c_numClPerSupercl)
++    {
++        // Diagonal super-cluster: self-interaction terms, spread over the tidxj threads.
++        for (int i = 0; i < c_numClPerSupercl; i++)
++        {
++            const float qi = xqib[i * c_clSize + tidxi].w;
++            eEl += qi * qi;
++            if (c_ljEwald)
++            {
++                eLj += nbfp[atib[i * c_clSize + tidxi] * (nbp.numTypes + 1)].x;
++            }
++        }
++        if (c_ljEwald)
++        {
++            eLj *= 0.5f * c_oneSixth * lje6_6 / c_clSize;
++        }
++        eEl /= nbp.epsfac * c_clSize;
++        eEl *= (kElec == 2) ? -nbp.ewaldBeta * c_1SqrtPi : -0.5f * nbp.cRf;
++    }
++
++    const bool nonSelfInteraction = !(nbSci.shift == c_centralShift && tidxj <= tidxi);
++
++    for (int jPacked = nbSci.cjPackedBegin; jPacked < nbSci.cjPackedEnd; jPacked++)
++    {
++        uint imask = plCj[jPacked].imei[widx].imask;
++        if (imask == 0u) { continue; }
++        const uint wexcl = excl[plCj[jPacked].imei[widx].exclInd].pair[tidx & 31];
++
++        for (int jm = 0; jm < c_jGroupSize; jm++)
++        {
++            if (!(imask & (c_superClMask << (jm * c_numClPerSupercl)))) { continue; }
++
++            uint         maskJi = 1u << (jm * c_numClPerSupercl);
++            const int    cj     = plCj[jPacked].cj[jm];
++            const int    aj     = cj * c_clSize + tidxj;
++            const float4 xqj    = xq[aj];
++            int          typej  = 0;
++            float2       ljcpj  = 0.0f;
++            if (c_ljComb) { ljcpj = ljComb[aj]; } else { typej = atomTypes[aj]; }
++            float3 fcj = 0.0f;
++
++            for (int i = 0; i < c_numClPerSupercl; i++, maskJi += maskJi)
++            {
++                if (!(imask & maskJi)) { continue; }
++                const int    ci  = sci * c_numClPerSupercl + i;
++                const float4 xqi = xqib[i * c_clSize + tidxi];
++                const float3 rv  = xqi.xyz - xqj.xyz;
++                float        r2  = dot(rv, rv);
++
++                if (kPrune && !simd_any(r2 < nbp.rlistOuterSq))
++                {
++                    imask &= ~maskJi;
++                }
++
++                const float intBit = (wexcl & maskJi) ? 1.0f : 0.0f;
++                const bool  inRange = c_exclusionForces
++                                             ? (r2 < nbp.rcoulombSq && (nonSelfInteraction || ci != cj))
++                                             : (r2 < nbp.rcoulombSq && intBit != 0.0f);
++                if (!inRange) { continue; }
++
++                float c6, c12;
++                int   typei = 0;
++                if (c_ljComb)
++                {
++                    const float2 ljcpi = ljcpib[i * c_clSize + tidxi];
++                    if (c_ljCombLB)
++                    {
++                        // 2^(1/6)*sigma/2-like and sqrt(12*epsilon)-like per-atom terms
++                        const float sigma   = ljcpi.x + ljcpj.x;
++                        const float epsilon = ljcpi.y * ljcpj.y;
++                        const float sigma2  = sigma * sigma;
++                        const float sigma6  = sigma2 * sigma2 * sigma2;
++                        c6                  = epsilon * sigma6;
++                        c12                 = c6 * sigma6;
++                    }
++                    else
++                    {
++                        c6  = ljcpi.x * ljcpj.x;
++                        c12 = ljcpi.y * ljcpj.y;
++                    }
++                }
++                else
++                {
++                    typei              = atib[i * c_clSize + tidxi];
++                    const float2 c6c12 = nbfp[nbp.numTypes * typei + typej];
++                    c6                 = c6c12.x;
++                    c12                = c6c12.y;
++                }
++
++                r2 = max(r2, c_minDist2);
++                const float invR  = rsqrt(r2);
++                const float invR2 = invR * invR;
++                float       invR6 = invR2 * invR2 * invR2;
++                if (c_exclusionForces) { invR6 *= intBit; }
++
++                float fInvr = invR6 * (c12 * invR6 - c6) * invR2;
++                float eLjP  = 0.0f;
++                if (kCalcEnergies || c_ljPSwitch)
++                {
++                    eLjP = intBit * (c12 * (invR6 * invR6 + nbp.repulsionShift.cpot) * c_oneTwelfth
++                                     - c6 * (invR6 + nbp.dispersionShift.cpot) * c_oneSixth);
++                }
++
++                if (c_ljFSwitch)
++                {
++                    const float r       = r2 * invR;
++                    const float rSwitch = max(r - nbp.rvdwSwitch, 0.0f);
++                    fInvr += -c6 * (nbp.dispersionShift.c2 + nbp.dispersionShift.c3 * rSwitch) * rSwitch * rSwitch * invR
++                             + c12 * (nbp.repulsionShift.c2 + nbp.repulsionShift.c3 * rSwitch) * rSwitch * rSwitch * invR;
++                    if (kCalcEnergies)
++                    {
++                        eLjP += c6 * (nbp.dispersionShift.c2 / 3 + nbp.dispersionShift.c3 / 4 * rSwitch) * rSwitch * rSwitch * rSwitch
++                                - c12 * (nbp.repulsionShift.c2 / 3 + nbp.repulsionShift.c3 / 4 * rSwitch) * rSwitch * rSwitch * rSwitch;
++                    }
++                }
++
++                if (c_ljEwald)
++                {
++                    float c6grid;
++                    if (kVdw == 5)
++                    {
++                        c6grid = nbfpComb[typei].x * nbfpComb[typej].x;
++                    }
++                    else
++                    {
++                        const float2 ci6 = nbfpComb[typei];
++                        const float2 cj6 = nbfpComb[typej];
++                        const float  sigma   = ci6.x + cj6.x;
++                        const float  epsilon = ci6.y * cj6.y;
++                        const float  sigma2  = sigma * sigma;
++                        c6grid               = epsilon * sigma2 * sigma2 * sigma2;
++                    }
++                    const float invR6nm = invR2 * invR2 * invR2;
++                    const float cr2     = lje2 * r2;
++                    const float expmcr2 = exp(-cr2);
++                    const float poly    = 1.0f + cr2 + 0.5f * cr2 * cr2;
++                    fInvr += c6grid * (invR6nm - expmcr2 * (invR6nm * poly + lje6_6)) * invR2;
++                    if (kCalcEnergies)
++                    {
++                        eLjP += c_oneSixth * c6grid * (invR6nm * (1.0f - expmcr2 * poly) + nbp.shLJEwald * intBit);
++                    }
++                }
++
++                if (c_ljPSwitch)
++                {
++                    const float r       = r2 * invR;
++                    const float rSwitch = max(r - nbp.rvdwSwitch, 0.0f);
++                    const float sw  = 1.0f + (nbp.vdwSwitch.c3 + (nbp.vdwSwitch.c4 + nbp.vdwSwitch.c5 * rSwitch) * rSwitch)
++                                                    * rSwitch * rSwitch * rSwitch;
++                    const float dsw = (3 * nbp.vdwSwitch.c3 + (4 * nbp.vdwSwitch.c4 + 5 * nbp.vdwSwitch.c5 * rSwitch) * rSwitch)
++                                      * rSwitch * rSwitch;
++                    fInvr = fInvr * sw - invR * eLjP * dsw;
++                    eLjP *= sw;
++                }
++
++                if (kVdwCutoffCheck)
++                {
++                    const float vdwInRange = (r2 < nbp.rvdwSq) ? 1.0f : 0.0f;
++                    fInvr *= vdwInRange;
++                    eLjP *= vdwInRange;
++                }
++                if (kCalcEnergies) { eLj += eLjP; }
++
++                const float qq = xqi.w * xqj.w;
++                if (kElec == 0)
++                {
++                    fInvr += qq * (c_exclusionForces ? intBit : 1.0f) * invR2 * invR;
++                    if (kCalcEnergies) { eEl += qq * (intBit * invR - nbp.cRf); }
++                }
++                else if (kElec == 1)
++                {
++                    fInvr += qq * (intBit * invR2 * invR - nbp.twoKrf);
++                    if (kCalcEnergies) { eEl += qq * (intBit * invR + 0.5f * nbp.twoKrf * r2 - nbp.cRf); }
++                }
++                else
++                {
++                    fInvr += qq * (intBit * invR2 * invR + pmecorrF(beta2 * r2) * beta3);
++                    if (kCalcEnergies)
++                    {
++                        // int_bit - erf(x) == int_bit - 1 + erfc(x)
++                        const float erfcV = erfcPos(r2 * invR * nbp.ewaldBeta);
++                        eEl += qq * (invR * (intBit - 1.0f + erfcV) - intBit * nbp.shEwald);
++                    }
++                }
++
++                const float3 fij = rv * fInvr;
++                fcj -= fij;
++                fci[i] += fij;
++            }
++            // j-force: sum the 8 i-atom contributions held by the 8 lanes of this tidxj.
++            fcj = reduceOverTidxi(fcj);
++            if (tidxi == 0) { atomicAdd3(f, aj, fcj); }
++        }
++        if (kPrune && lane == 0)
++        {
++            // Update the imask with the new one which does not contain out-of-range clusters.
++            plCj[jPacked].imei[widx].imask = imask;
++        }
++    }
++
++    // i-forces: sum over the 4 tidxj of this SIMD-group; both SIMD-groups add atomically.
++    float3 fShiftBuf = 0.0f;
++    for (int i = 0; i < c_numClPerSupercl; i++)
++    {
++        const float3 v = reduceOverTidxj(fci[i]);
++        if (lane < uint(c_clSize))
++        {
++            atomicAdd3(f, (sci * c_numClPerSupercl + i) * c_clSize + tidxi, v);
++        }
++        fShiftBuf += v;
++    }
++    if (nbp.calcFshift != 0 && nbSci.shift != c_centralShift)
++    {
++        fShiftBuf = reduceOverTidxi(fShiftBuf);
++        if (lane == 0) { atomicAdd3(fShift, nbSci.shift, fShiftBuf); }
++    }
++
++    if (kCalcEnergies)
++    {
++        eLj = simd_sum(eLj);
++        eEl = simd_sum(eEl);
++        if (lane == 0)
++        {
++            atomic_fetch_add_explicit(eLJ, eLj, memory_order_relaxed);
++            atomic_fetch_add_explicit(eElec, eEl, memory_order_relaxed);
++        }
++    }
++}
++
++// Pair-list pruning (GROMACS nbnxn_kernel_prune[_rolling]_opencl).
++kernel void nbnxm_prune(device const float4*   xq             [[buffer(0)]],
++                        device const float*    shiftVec       [[buffer(1)]],
++                        device const Sci*      plSci          [[buffer(2)]],
++                        device CjPacked*       plCj           [[buffer(3)]],
++                        device uint*           prePrunedImask [[buffer(4)]],
++                        constant NbParams&     nbp            [[buffer(5)]],
++                        uint  bidx  [[threadgroup_position_in_grid]],
++                        uint  tidx  [[thread_index_in_threadgroup]],
++                        uint  lane  [[thread_index_in_simdgroup]],
++                        uint  widx  [[simdgroup_index_in_threadgroup]])
++{
++    threadgroup float4 xib[c_numClPerSupercl * c_clSize];
++
++    const int sciIndex = int(bidx) * nbp.numParts + nbp.part;
++    if (sciIndex >= nbp.numSci) { return; } // uniform over the threadgroup
++
++    const int tidxi = tidx % c_clSize;
++    const int tidxj = tidx / c_clSize;
++
++    const Sci nbSci = plSci[sciIndex];
++    const int sci   = nbSci.sci;
++    {
++        const int ai = sci * c_numClPerSupercl * c_clSize + tidx;
++        float4    x  = xq[ai];
++        x.xyz += loadShift(shiftVec, nbSci.shift);
++        xib[tidx] = x;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int jPacked = nbSci.cjPackedBegin; jPacked < nbSci.cjPackedEnd; jPacked++)
++    {
++        uint imaskFull, imaskCheck, imaskNew;
++        if (kFreshList)
++        {
++            imaskFull  = plCj[jPacked].imei[widx].imask;
++            imaskCheck = imaskFull;
++            imaskNew   = 0u;
++        }
++        else
++        {
++            imaskFull  = prePrunedImask[jPacked * 2 + widx];
++            imaskNew   = plCj[jPacked].imei[widx].imask;
++            imaskCheck = imaskNew ^ imaskFull;
++        }
++        if (imaskCheck != 0u)
++        {
++            for (int jm = 0; jm < c_jGroupSize; jm++)
++            {
++                if (!(imaskCheck & (c_superClMask << (jm * c_numClPerSupercl)))) { continue; }
++                uint         maskJi = 1u << (jm * c_numClPerSupercl);
++                const int    cj     = plCj[jPacked].cj[jm];
++                const float3 xj     = xq[cj * c_clSize + tidxj].xyz;
++                for (int i = 0; i < c_numClPerSupercl; i++, maskJi += maskJi)
++                {
++                    if (!(imaskCheck & maskJi)) { continue; }
++                    const float3 rv = xib[i * c_clSize + tidxi].xyz - xj;
++                    const float  r2 = dot(rv, rv);
++                    if (kFreshList && !simd_any(r2 < nbp.rlistOuterSq)) { imaskFull &= ~maskJi; }
++                    if (simd_any(r2 < nbp.rlistInnerSq)) { imaskNew |= maskJi; }
++                }
++            }
++        }
++        if (lane == 0)
++        {
++            if (kFreshList) { prePrunedImask[jPacked * 2 + widx] = imaskFull; }
++            plCj[jPacked].imei[widx].imask = imaskNew;
++        }
++    }
++}
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+new file mode 100644
+index 0000000..63c149d
+--- /dev/null
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+@@ -0,0 +1,123 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Data types used internally in the nbnxm Metal implementation.
++ *
++ *  \ingroup module_nbnxm
++ */
++#ifndef GMX_NBNXM_METAL_NBNXM_METAL_TYPES_H
++#define GMX_NBNXM_METAL_NBNXM_METAL_TYPES_H
++
++#include <map>
++#include <memory>
++
++#include "gromacs/gpu_utils/devicebuffer.h"
++#include "gromacs/gpu_utils/gpueventsynchronizer.h"
++#include "gromacs/gpu_utils/gputraits_metal.h"
++#include "gromacs/gpu_utils/metalutils.h"
++#include "gromacs/mdtypes/interaction_const.h"
++#include "gromacs/nbnxm/gpu_types_common.h"
++#include "gromacs/nbnxm/nbnxm.h"
++#include "gromacs/nbnxm/nbnxm_gpu.h"
++#include "gromacs/nbnxm/pairlist.h"
++#include "gromacs/utility/enumerationhelpers.h"
++
++struct gmx_wallclock_gpu_nbnxn_t;
++
++namespace gmx
++{
++
++/*! \internal
++ * \brief Parameters passed to the Metal kernels; must match NbParams in nbnxm_metal_kernels.metal.
++ */
++struct MetalNbParams
++{
++    int   numTypes;
++    float epsfac;
++    float cRf;
++    float twoKrf;
++    float ewaldBeta;
++    float shEwald;
++    float shLJEwald;
++    float ewaldCoeffLJ;
++    float rcoulombSq;
++    float rvdwSq;
++    float rvdwSwitch;
++    float rlistOuterSq;
++    float rlistInnerSq;
++    float dispersionShift[3]; //!< c2, c3, cpot
++    float repulsionShift[3];  //!< c2, c3, cpot
++    float vdwSwitch[3];       //!< c3, c4, c5
++    int   calcFshift;
++    int   numParts;
++    int   part;
++    int   numSci;
++};
++
++/*! \internal
++ * \brief Main data structure for Metal nonbonded force calculations.
++ */
++struct NbnxmGpu
++{
++    //! Metal device context
++    const DeviceContext* deviceContext_;
++    //! Compiled kernel library (see metal_runtime.h)
++    void* library = nullptr;
++    //! Compute pipelines, keyed by kernel flavour
++    std::map<int, void*> pipelines;
++    //! true if doing both local/non-local NB work on GPU
++    bool bUseTwoStreams = false;
++    //! true indicates that the nonlocal_done event was marked
++    bool bNonLocalStreamDoneMarked = false;
++    //! atom data
++    NBAtomDataGpu* atdat = nullptr;
++    //! parameters required for the non-bonded calc.
++    NBParamGpu* nbparam = nullptr;
++    //! pair-list data structures (local and non-local)
++    EnumerationArray<InteractionLocality, std::unique_ptr<GpuPairlist>> plist = { nullptr };
++    //! fep-list data structures (local and non-local)
++    EnumerationArray<InteractionLocality, std::unique_ptr<GpuFeplist>> feplist = { { nullptr } };
++    //! host buffers required for the FEP H2D copies
++    GpuFepHostData* fephostdata = nullptr;
++    //! staging area where fshift/energies get downloaded
++    NBStagingData nbst;
++    //! array of atom indices
++    DeviceBuffer<int> atomIndices;
++    //! size of atom indices
++    int atomIndicesSize = 0;
++    //! size of atom indices allocated in device buffer
++    int atomIndicesSize_alloc = 0;
++    //! x buf ops num of atoms
++    DeviceBuffer<int> cxy_na;
++    //! number of elements in cxy_na
++    int ncxy_na = 0;
++    //! number of elements allocated in device buffer
++    int ncxy_na_alloc = 0;
++    //! x buf ops cell index mapping
++    DeviceBuffer<int> cxy_ind;
++    //! number of elements in cxy_ind
++    int ncxy_ind = 0;
++    //! number of elements allocated in device buffer
++    int ncxy_ind_alloc = 0;
++    //! local and non-local GPU queues
++    EnumerationArray<InteractionLocality, const DeviceStream*> deviceStreams;
++    //! Event triggered when the non-local non-bonded kernel is done
++    GpuEventSynchronizer nonlocal_done;
++    //! Event triggered when the local-stream tasks preceding non-local work are done
++    GpuEventSynchronizer misc_ops_and_local_H2D_done;
++    //! True if there has been local/nonlocal GPU work, either bonded or nonbonded, scheduled
++    EnumerationArray<InteractionLocality, bool> haveWork;
++    //! True if event-based timing is enabled.
++    bool bDoTime = false;
++    //! Metal timers (command-buffer GPU timestamps).
++    GpuTimers* timers = nullptr;
++    //! Timing data.
++    std::unique_ptr<gmx_wallclock_gpu_nbnxn_t> timings;
++};
++
++} // namespace gmx
++
++#endif
+diff --git a/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp b/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp
+index 786e39a..3cf6ad8 100644
+--- a/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp
++++ b/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp
+@@ -56,6 +56,8 @@
+ #    include "gromacs/nbnxm/sycl/nbnxm_sycl_types.h"
+ #elif GMX_GPU_HIP
+ #    include "gromacs/nbnxm/hip/nbnxm_hip_types.h"
++#elif GMX_GPU_METAL
++#    include "gromacs/nbnxm/metal/nbnxm_metal_types.h"
+ #endif
+ #include "gromacs/utility/exceptions.h"
+ 
+diff --git a/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp b/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
+index 2d8c670..a930c28 100644
+--- a/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
++++ b/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
+@@ -57,6 +57,10 @@
+ #    include "opencl/nbnxm_ocl_types.h"
+ #endif
+ 
++#if GMX_GPU_METAL
++#    include "metal/nbnxm_metal_types.h"
++#endif
++
+ #if GMX_GPU_HIP
+ #    include "hip/nbnxm_hip_kernel_utils.h"
+ #    include "hip/nbnxm_hip_types.h"
+diff --git a/src/gromacs/nbnxm/pairlist.h b/src/gromacs/nbnxm/pairlist.h
+index fa56660..a01b055 100644
+--- a/src/gromacs/nbnxm/pairlist.h
++++ b/src/gromacs/nbnxm/pairlist.h
+@@ -167,7 +167,7 @@ static inline int atomIndexInClusterpairSplit(const int atomIndex)
+ //! Whether we want to use GPU for neighbour list sorting
+ constexpr bool nbnxmSortListsOnGpu()
+ {
+-    return (GMX_GPU && !GMX_GPU_OPENCL);
++    return (GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL);
+ }
+ 
+ /*! \internal
