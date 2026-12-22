@@ -1,0 +1,68 @@
+# gromacs-macos
+
+GROMACS, native on the Mac: a build kit for Apple Silicon, plus a **Metal GPU
+backend** being developed against upstream GROMACS.
+
+| Part | What it is | State |
+|---|---|---|
+| **Build kit** (`scripts/`, `cmake/`) | Builds upstream GROMACS for Apple Silicon: ARM NEON SIMD kernels, OpenMP through Homebrew's libomp, FFTW, Accelerate, thread-MPI or Open MPI | works |
+| **Metal backend** (`metal/`) | A GPU compute backend for Apple GPUs, validated kernel by kernel against a CPU reference | phase 0: standalone nonbonded kernel |
+| **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | series empty so far |
+
+## Quick start (CPU build)
+
+```bash
+git clone --recurse-submodules --shallow-submodules https://github.com/<you>/gromacs-macos
+cd gromacs-macos
+scripts/bootstrap.sh          # Homebrew deps + GROMACS sources
+scripts/build.sh              # configure, build, install to ./install
+source install/bin/GMXRC
+gmx --version
+scripts/bench.sh              # synthetic nonbonded benchmark
+```
+
+`scripts/build.sh` options:
+
+| Flag | Effect |
+|---|---|
+| `--prefix DIR` | install location (default `./install`) |
+| `--jobs N` | parallel build jobs |
+| `--double` | double-precision build |
+| `--mpi` | real MPI (Open MPI, `WITH_MPI=1 scripts/bootstrap.sh`) instead of thread-MPI |
+| `--opencl` | GROMACS' OpenCL GPU path; experimental, Apple has deprecated OpenCL |
+| `--tests` | build and run GROMACS' fast unit tests |
+
+Requirements: macOS on Apple Silicon, Xcode command line tools, Homebrew.
+
+## Metal backend
+
+```bash
+cmake -S metal -B build/metal
+cmake --build build/metal
+ctest --test-dir build/metal -V
+```
+
+The test runs a 3,000-atom and a 30,000-atom LJ + reaction-field system on the
+GPU and on a double-precision CPU reference, and checks that energies and
+forces agree. On an M4 Pro: relative force error about 1e-6, and about 10 ms
+per evaluation for 30k atoms with the all-pairs kernel.
+
+The roadmap (NBNXM pair-list kernels, `GMX_GPU=Metal`, PME with VkFFT's Metal
+backend, GPU update and constraints) is in
+[docs/metal-backend.md](docs/metal-backend.md).
+
+## Working on the fork
+
+Changes to GROMACS itself are kept as patches, not a full copy of its history:
+
+```bash
+scripts/apply-patches.sh      # apply patches/*.patch onto gromacs/
+# commit inside gromacs/ as usual, then:
+scripts/export-patches.sh     # write the series back to patches/
+```
+
+## License
+
+LGPL-2.1-or-later, the same as GROMACS. GROMACS is © the GROMACS development
+team; see `gromacs/COPYING` and `gromacs/AUTHORS`. This is an independent
+project, not an official GROMACS release.
