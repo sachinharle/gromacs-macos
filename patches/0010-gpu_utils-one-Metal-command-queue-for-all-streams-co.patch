@@ -1,0 +1,432 @@
+From 0b83ca0a67b7ebec1a980075f20467a5599c2506 Mon Sep 17 00:00:00 2001
+From: sachinmitwpu <sachinharle@mitwpu.edu.in>
+Date: Tue, 22 Dec 2026 20:39:34 +0530
+Subject: [PATCH 10/11] gpu_utils: one Metal command queue for all streams;
+ command-buffer trace
+
+Give every GROMACS device stream the same Metal command queue unless
+GMX_METAL_MULTI_QUEUE is set. Within one queue Metal's hazard tracking
+already orders command buffers that use the same buffers and overlaps
+those that do not, so cross-stream markers and waits need no shared-event
+round trip. On Apple GPUs each such round trip left the GPU idle for
+30-60 us; at 97k atoms with everything on the GPU that was 21% of the
+step, and one queue runs 16-17% faster (42% at 12k atoms).
+
+Add GMX_METAL_TRACE=<file>: a tab-separated trace, written at exit, of
+every command buffer (queue, kernel names or copy kind, commit time, GPU
+start and end) and of host waits, for performance work.
+
+Let a dispatch set its threadgroup memory size at run time
+(Dispatch::threadgroupMemory, bound at [[threadgroup(0)]]), and let
+KernelLibrary::pipeline take its function constants in a vector.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/metal_runtime.h  |   2 +
+ src/gromacs/gpu_utils/metal_runtime.mm | 213 ++++++++++++++++++++++++-
+ src/gromacs/gpu_utils/metalutils.cpp   |   9 +-
+ src/gromacs/gpu_utils/metalutils.h     |   2 +
+ 4 files changed, 217 insertions(+), 9 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+index 642cda3..9e5b1bf 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.h
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -155,6 +155,8 @@ struct Dispatch
+     int              numArgs  = 0;
+     size_t           groups[3]  = { 1, 1, 1 }; //!< threadgroups per dimension
+     size_t           threads[3] = { 1, 1, 1 }; //!< threads per threadgroup per dimension
++    //! Bytes of threadgroup memory bound at [[threadgroup(0)]], for kernels that size it at run time
++    size_t threadgroupMemory = 0;
+ };
+ 
+ /*! \brief Enqueue several dispatches as one command buffer, in order.
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index 81ad3b7..9afc61c 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -20,9 +20,15 @@
+ #import <Foundation/Foundation.h>
+ #include <IOKit/IOKitLib.h>
+ 
++#include <mach/mach_time.h>
++
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <map>
+ #include <string>
++#include <vector>
+ 
+ #include "gromacs/utility/exceptions.h"
+ #include "gromacs/utility/fatalerror.h"
+@@ -51,7 +57,7 @@
+     id<MTLCommandBuffer>        lastCommitted;
+     std::deque<PendingHostCopy> pending;
+     std::mutex                  mutex;
+-    bool                        useTiming = false;
++    int                         traceId   = 0;
+ };
+ 
+ namespace
+@@ -79,13 +85,18 @@ void checkCommandBuffer(id<MTLCommandBuffer> cb)
+     }
+ }
+ 
++double hostTimeSeconds();
++void   traceHostWait(id<MTLCommandBuffer> cb, const char* label, double waitStart);
++
+ //! Land pending device-to-host copies submitted at or before \p upToSeq. Caller holds the mutex.
+ void flushPendingLocked(Stream* stream, uint64_t upToSeq)
+ {
+     while (!stream->pending.empty() && stream->pending.front().seq <= upToSeq)
+     {
+         PendingHostCopy& p = stream->pending.front();
++        const double waitStart = hostTimeSeconds();
+         [p.commandBuffer waitUntilCompleted];
++        traceHostWait(p.commandBuffer, "host copy", waitStart);
+         checkCommandBuffer(p.commandBuffer);
+         std::memcpy(p.host, p.staging.contents, p.bytes);
+         stream->pending.pop_front();
+@@ -137,6 +148,126 @@ int queryGpuCoreCount()
+     return count;
+ }
+ 
++/* Command-buffer trace, for performance work: with GMX_METAL_TRACE=<file>, every
++ * command buffer is recorded with its queue, its label (kernel names, or the kind
++ * of copy or synchronization), when the CPU committed it and when the GPU ran it.
++ * Host waits are recorded too, as queue 0 ("host wait", "host sync", "host copy"):
++ * when the CPU began waiting, when the GPU work it waited for ended, and when the
++ * CPU resumed. The file is written at exit, one line per record, times in
++ * microseconds from the first commit. */
++struct TraceRecord
++{
++    int         queue;
++    std::string label;
++    double      commit, gpuStart, gpuEnd;
++};
++
++struct Trace
++{
++    std::mutex                  mutex;
++    std::vector<TraceRecord>    records;
++    std::map<void*, std::string> pipelineNames;
++    std::string                 path;
++    int                         numQueues = 0;
++};
++
++Trace* trace()
++{
++    static Trace* s_trace = []() -> Trace* {
++        const char* path = std::getenv("GMX_METAL_TRACE");
++        if (!path || !*path)
++        {
++            return nullptr;
++        }
++        auto* t = new Trace;
++        t->path = path;
++        std::atexit([] {
++            Trace* t = trace();
++            std::lock_guard<std::mutex> lock(t->mutex);
++            FILE* f = std::fopen(t->path.c_str(), "w");
++            if (!f)
++            {
++                return;
++            }
++            double t0 = t->records.empty() ? 0 : t->records.front().commit;
++            for (const auto& r : t->records)
++            {
++                t0 = std::min(t0, r.commit);
++            }
++            std::fprintf(f, "queue\tlabel\tcommit_us\tgpu_start_us\tgpu_end_us\n");
++            for (const auto& r : t->records)
++            {
++                std::fprintf(f,
++                             "%d\t%s\t%.1f\t%.1f\t%.1f\n",
++                             r.queue,
++                             r.label.c_str(),
++                             (r.commit - t0) * 1e6,
++                             (r.gpuStart - t0) * 1e6,
++                             (r.gpuEnd - t0) * 1e6);
++            }
++            std::fclose(f);
++        });
++        return t;
++    }();
++    return s_trace;
++}
++
++//! Host time in seconds, in the same time base as GPUStartTime and GPUEndTime.
++double hostTimeSeconds()
++{
++    static const double s_secondsPerTick = [] {
++        mach_timebase_info_data_t tb;
++        mach_timebase_info(&tb);
++        return double(tb.numer) / double(tb.denom) * 1e-9;
++    }();
++    return double(mach_absolute_time()) * s_secondsPerTick;
++}
++
++//! Records a host wait on \p cb in the trace, if tracing is on: from the end of its GPU work to
++//! the time the waiting thread got control back; \p waitStart (the commit column) is when it began waiting.
++void traceHostWait(id<MTLCommandBuffer> cb, const char* label, double waitStart)
++{
++    Trace* t = trace();
++    if (!t)
++    {
++        return;
++    }
++    const double woke = hostTimeSeconds();
++    std::lock_guard<std::mutex> lock(t->mutex);
++    t->records.push_back({ 0, label, waitStart, cb.GPUEndTime, woke });
++}
++
++//! Records \p cb in the trace, if tracing is on. Call right before committing it.
++void traceCommandBuffer(Stream* stream, id<MTLCommandBuffer> cb, std::string label)
++{
++    Trace* t = trace();
++    if (!t)
++    {
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lock(t->mutex);
++        if (stream->traceId == 0)
++        {
++            stream->traceId = ++t->numQueues;
++        }
++    }
++    const int    queue  = stream->traceId;
++    const double commit = hostTimeSeconds();
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        std::lock_guard<std::mutex> lock(t->mutex);
++        t->records.push_back({ queue, label, commit, done.GPUStartTime, done.GPUEndTime });
++    }];
++}
++
++std::string pipelineName(void* pipeline)
++{
++    Trace* t = trace();
++    std::lock_guard<std::mutex> lock(t->mutex);
++    auto it = t->pipelineNames.find(pipeline);
++    return it == t->pipelineNames.end() ? std::string("kernel") : it->second;
++}
++
+ } // namespace
+ 
+ DeviceDescription describeDefaultDevice()
+@@ -200,12 +331,25 @@ size_t bufferLength(void* buffer)
+     return buffer ? ((__bridge id<MTLBuffer>)buffer).contents : nullptr;
+ }
+ 
+-Stream* createStream(bool useTiming)
++namespace
+ {
+-    auto* s      = new Stream;
+-    s->queue     = [device() newCommandQueue];
+-    s->event     = [device() newSharedEvent];
+-    s->useTiming = useTiming;
++/* All GROMACS device streams share one Metal command queue, unless
++ * GMX_METAL_MULTI_QUEUE is set. Within one queue Metal orders command
++ * buffers that touch the same buffers and still overlaps those that do not,
++ * so the cross-stream waits GROMACS asks for are already met. Across queues
++ * each wait is a shared-event signal and wait, and on Apple GPUs each such
++ * pair leaves the GPU idle for 30-60 us: at 97k atoms a step had about
++ * 400 us of these bubbles (21% of the step) with separate queues and 130 us
++ * with one queue, which runs 17% faster. */
++Stream*    s_sharedStream     = nullptr;
++int        s_sharedStreamRefs = 0;
++std::mutex s_sharedStreamMutex;
++
++Stream* newStream()
++{
++    auto* s  = new Stream;
++    s->queue = [device() newCommandQueue];
++    s->event = [device() newSharedEvent];
+     if (!s->queue || !s->event)
+     {
+         delete s;
+@@ -213,9 +357,37 @@ size_t bufferLength(void* buffer)
+     }
+     return s;
+ }
++} // namespace
++
++Stream* createStream(bool /*useTiming*/)
++{
++    // Timing events are command buffers, so a stream needs no timing state.
++    if (std::getenv("GMX_METAL_MULTI_QUEUE"))
++    {
++        return newStream();
++    }
++    std::lock_guard<std::mutex> lock(s_sharedStreamMutex);
++    if (!s_sharedStream)
++    {
++        s_sharedStream = newStream();
++    }
++    s_sharedStreamRefs++;
++    return s_sharedStream;
++}
+ 
+ void destroyStream(Stream* stream)
+ {
++    if (stream && stream == s_sharedStream)
++    {
++        std::lock_guard<std::mutex> lock(s_sharedStreamMutex);
++        if (--s_sharedStreamRefs == 0)
++        {
++            synchronizeStream(stream);
++            delete s_sharedStream;
++            s_sharedStream = nullptr;
++        }
++        return;
++    }
+     if (stream)
+     {
+         synchronizeStream(stream);
+@@ -258,7 +430,9 @@ void synchronizeStream(Stream* stream)
+         std::lock_guard<std::mutex> lock(stream->mutex);
+         if (stream->lastCommitted)
+         {
++            const double waitStart = hostTimeSeconds();
+             [stream->lastCommitted waitUntilCompleted];
++            traceHostWait(stream->lastCommitted, "host sync", waitStart);
+             checkCommandBuffer(stream->lastCommitted);
+         }
+         flushPendingLocked(stream, stream->seq);
+@@ -285,6 +459,7 @@ void copyToBuffer(Stream* stream, void* buffer, size_t offset, const void* host,
+             destinationOffset:offset
+                          size:bytes];
+         [blit endEncoding];
++        traceCommandBuffer(stream, cb, "copy H2D " + std::to_string(bytes));
+         commitCommandBuffer(stream, cb, timingEvent);
+         if (sync)
+         {
+@@ -311,6 +486,7 @@ void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, siz
+             destinationOffset:0
+                          size:bytes];
+         [blit endEncoding];
++        traceCommandBuffer(stream, cb, "copy D2H " + std::to_string(bytes));
+ 
+         std::lock_guard<std::mutex> lock(stream->mutex);
+         [cb commit];
+@@ -344,6 +520,7 @@ void copyBetweenBuffers(Stream* stream, void* dst, void* src, size_t bytes, bool
+             destinationOffset:0
+                          size:bytes];
+         [blit endEncoding];
++        traceCommandBuffer(stream, cb, "copy D2D " + std::to_string(bytes));
+         commitCommandBuffer(stream, cb, timingEvent);
+         if (sync)
+         {
+@@ -365,6 +542,7 @@ void clearBuffer(Stream* stream, void* buffer, size_t offset, size_t bytes)
+         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+         [blit fillBuffer:(__bridge id<MTLBuffer>)buffer range:NSMakeRange(offset, bytes) value:0];
+         [blit endEncoding];
++        traceCommandBuffer(stream, cb, "clear " + std::to_string(bytes));
+         commitCommandBuffer(stream, cb, nullptr);
+     }
+ }
+@@ -375,6 +553,7 @@ Marker markStream(Stream* stream)
+     @autoreleasepool
+     {
+         id<MTLCommandBuffer> cb = [stream->queue commandBuffer];
++        traceCommandBuffer(stream, cb, "marker");
+         std::lock_guard<std::mutex> lock(stream->mutex);
+         m.stream = stream;
+         m.value  = ++stream->eventValue;
+@@ -393,7 +572,9 @@ void waitMarker(const Marker& marker)
+     @autoreleasepool
+     {
+         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
++        const double waitStart = hostTimeSeconds();
+         [cb waitUntilCompleted];
++        traceHostWait(cb, "host wait", waitStart);
+         checkCommandBuffer(cb);
+         std::lock_guard<std::mutex> lock(marker.stream->mutex);
+         flushPendingLocked(marker.stream, marker.seq);
+@@ -429,6 +610,7 @@ void enqueueWaitForMarker(Stream* waitingStream, const Marker& marker)
+     {
+         id<MTLCommandBuffer> cb = beginCommandBuffer(waitingStream);
+         [cb encodeWaitForEvent:marker.stream->event value:marker.value];
++        traceCommandBuffer(waitingStream, cb, "wait");
+         commitCommandBuffer(waitingStream, cb, nullptr);
+     }
+ }
+@@ -545,6 +727,11 @@ bool isStreamIdle(Stream* stream)
+         else if (pso)
+         {
+             result = (__bridge_retained void*)pso;
++            if (Trace* t = trace())
++            {
++                std::lock_guard<std::mutex> lock(t->mutex);
++                t->pipelineNames[result] = name;
++            }
+         }
+     }
+     if (!result)
+@@ -592,10 +779,24 @@ void dispatchSequence(Stream* stream, const Dispatch* dispatches, int numDispatc
+                     [enc setBytes:arg.bytes length:arg.size atIndex:i];
+                 }
+             }
++            if (dispatch.threadgroupMemory > 0)
++            {
++                // Metal requires a multiple of 16 bytes
++                [enc setThreadgroupMemoryLength:(dispatch.threadgroupMemory + 15) / 16 * 16 atIndex:0];
++            }
+             [enc dispatchThreadgroups:MTLSizeMake(dispatch.groups[0], dispatch.groups[1], dispatch.groups[2])
+                 threadsPerThreadgroup:MTLSizeMake(dispatch.threads[0], dispatch.threads[1], dispatch.threads[2])];
+         }
+         [enc endEncoding];
++        if (trace())
++        {
++            std::string label;
++            for (int d = 0; d < numDispatches; d++)
++            {
++                label += (d > 0 ? "+" : "") + pipelineName(dispatches[d].pipeline);
++            }
++            traceCommandBuffer(stream, cb, label);
++        }
+         commitCommandBuffer(stream, cb, timingEvent);
+     }
+ }
+diff --git a/src/gromacs/gpu_utils/metalutils.cpp b/src/gromacs/gpu_utils/metalutils.cpp
+index 7687662..3a642f3 100644
+--- a/src/gromacs/gpu_utils/metalutils.cpp
++++ b/src/gromacs/gpu_utils/metalutils.cpp
+@@ -21,6 +21,11 @@ namespace metal
+ {
+ 
+ void* KernelLibrary::pipeline(const char* name, std::initializer_list<FunctionConstant> constants, int threadsPerGroup)
++{
++    return pipeline(name, std::vector<FunctionConstant>(constants), threadsPerGroup);
++}
++
++void* KernelLibrary::pipeline(const char* name, const std::vector<FunctionConstant>& constants, int threadsPerGroup)
+ {
+     std::string key = name;
+     for (const auto& c : constants)
+@@ -39,9 +44,7 @@ void* KernelLibrary::pipeline(const char* name, std::initializer_list<FunctionCo
+     {
+         library_ = compileLibrary(source_);
+     }
+-    const std::vector<FunctionConstant> values(constants);
+-    void*                               pso =
+-            makePipeline(library_, name, values.data(), static_cast<int>(values.size()), 32, threadsPerGroup);
++    void* pso = makePipeline(library_, name, constants.data(), static_cast<int>(constants.size()), 32, threadsPerGroup);
+     pipelines_.emplace(key, pso);
+     return pso;
+ }
+diff --git a/src/gromacs/gpu_utils/metalutils.h b/src/gromacs/gpu_utils/metalutils.h
+index bd7c41a..551e48a 100644
+--- a/src/gromacs/gpu_utils/metalutils.h
++++ b/src/gromacs/gpu_utils/metalutils.h
+@@ -68,6 +68,8 @@ public:
+      * threadgroup on 32-wide SIMD-groups.
+      */
+     void* pipeline(const char* name, std::initializer_list<FunctionConstant> constants, int threadsPerGroup);
++    //! As above, with the constants in a vector.
++    void* pipeline(const char* name, const std::vector<FunctionConstant>& constants, int threadsPerGroup);
+ 
+ private:
+     const char*                  source_;

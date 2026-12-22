@@ -132,7 +132,9 @@ for entry in "${FLAVOURS[@]}"; do
   run "$name-rc.log" C mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rc" -nb cpu -ntmpi 1 -ntomp "$THREADS"
   run "$name-rg.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rg" -nb gpu -pme cpu -ntmpi 1 -ntomp "$THREADS"
   run "$name-pc.log" C mdrun -s "$name-s0.tpr" -deffnm "$name-pc" -nb cpu -ntmpi 1 -ntomp "$THREADS"
-  run "$name-pg.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pg" -nb gpu -pme cpu -ntmpi 1 -ntomp "$THREADS"
+  # -update cpu: the step-0 pressure is to check the non-bonded virial, not the GPU
+  # constraint virial (the update section below checks that)
+  run "$name-pg.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pg" -nb gpu -pme cpu -update cpu -ntmpi 1 -ntomp "$THREADS"
   grep -q "1 GPU selected" "$name-rg.log" || { echo "$name: the Metal run did not use the GPU" >&2; exit 1; }
   energies "$name-rc.edr" "$name-rc.xvg"; energies "$name-rg.edr" "$name-rg.xvg"
   pressure "$name-pc.edr" "$name-pc.xvg"; pressure "$name-pg.edr" "$name-pg.xvg"
@@ -153,7 +155,7 @@ for entry in "${FLAVOURS[@]}"; do
   IFS='|' read -r name top lines <<< "$entry"
   [[ "$lines" == *"coulombtype = PME"* && "$lines" != *"vdwtype = PME"* ]] || continue
   run "$name-rp.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rp" -nb gpu -pme gpu -ntmpi 1 -ntomp "$THREADS"
-  run "$name-pp.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pp" -nb gpu -pme gpu -notunepme -ntmpi 1 -ntomp "$THREADS"
+  run "$name-pp.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pp" -nb gpu -pme gpu -update cpu -notunepme -ntmpi 1 -ntomp "$THREADS"
   grep -q "PME tasks will do all aspects on the GPU" "$name-pp.log" || { echo "$name: PME did not run on the GPU" >&2; exit 1; }
   recip "$name-rc.edr" "$name-rc-recip.xvg"; recip "$name-rp.edr" "$name-rp-recip.xvg"
   pressure "$name-pp.edr" "$name-pp.xvg"

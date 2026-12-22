@@ -6,7 +6,7 @@ backend** being developed against upstream GROMACS.
 | Part | What it is | State |
 |---|---|---|
 | **Build kit** (`scripts/`, `cmake/`) | Builds upstream GROMACS for Apple Silicon: ARM NEON SIMD kernels, OpenMP through Homebrew's libomp, FFTW, Accelerate, thread-MPI or Open MPI | works |
-| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 4: non-bonded, PME, update and constraints (`-update gpu`, the default) and bonded interactions (`-bonded gpu`) on the GPU; 4.1× faster than CPU-only at 97k atoms |
+| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 5: non-bonded, PME, update and constraints (`-update gpu`, the default) and bonded interactions (`-bonded gpu`) on the GPU; phase 5 made the GPU step 16% faster at 97k atoms and 42% at 12k |
 | **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | 9 patches (the Metal backend) |
 
 ## Quick start (CPU build)
