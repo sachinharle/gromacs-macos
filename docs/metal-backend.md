@@ -8,9 +8,10 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 ## Facts that shape the design
 
 - **Unified memory.** CPU and GPU share physical memory. `MTLStorageModeShared`
-  buffers mean no host↔device copies: the CPU can write coordinates and read
-  forces in place. Much of GROMACS' transfer and staging logic can become
-  a no-op.
+  buffers could make host↔device copies unnecessary, with the CPU writing
+  coordinates and reading forces in place. Phase 2 still performs real
+  copies, keeping GROMACS' stream-ordered semantics; dropping them is a later
+  optimisation.
 - **FP32 only.** Apple GPUs have no FP64. GROMACS GPU kernels are already
   mixed precision (FP32), so this matches. Double-precision builds stay CPU-only.
 - **SIMD-group width of 32**, like a CUDA warp. The NBNXM GPU cluster layout
@@ -27,13 +28,14 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 |---|---|---|---|
 | 0 | Standalone LJ + reaction-field kernel, CPU reference, tests | `metal/` | **done** |
 | 1 | Port the NBNXM cluster-pair kernel (from `src/gromacs/nbnxm/opencl/nbnxm_ocl_kernel.clh`) to MSL, Ewald and LJ-PME variants, exclusion masks, pruning kernel | `metal/` | **done** (standalone; list built on the CPU by `metal/`) |
-| 2 | `GMX_GPU=Metal` in CMake; `DeviceContext`, `DeviceStream`, `DeviceBuffer`, `GpuEventSynchronizer` implementations in `src/gromacs/gpu_utils/`; hook the kernels into `nbnxm/metal/` | `patches/` | next |
+| 2 | `GMX_GPU=Metal` in CMake; `DeviceContext`, `DeviceStream`, `DeviceBuffer`, `GpuEventSynchronizer` implementations in `src/gromacs/gpu_utils/`; hook the kernels into `nbnxm/metal/` | `patches/` | **done**: `mdrun -nb gpu` runs short-range non-bonded on the GPU |
 | 3 | PME on the GPU: spread/gather kernels plus VkFFT's Metal backend for the 3D FFT | `patches/` | planned |
 | 4 | GPU update and constraints (LINCS/SETTLE), bonded interactions, GPU-resident steps | `patches/` | planned |
 
-Each phase is validated against the CPU SIMD path in the same build, with
-GROMACS' own test suite (`ctest -L GTest`) plus the
-`gmx nonbonded-benchmark` and regression tests.
+Each phase is validated against the CPU SIMD path in the same build.
+From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
+GROMACS' own test suite (`ctest -L GTest`) and regression tests are still
+to be run against the Metal build.
 
 ## Phase 0 details
 
@@ -130,10 +132,96 @@ rlist = 1.1 nm, M4 Pro, median GPU time per force evaluation):
 These times cover the kernels only. Building the list on the CPU takes
 about 300 ms at this size; in GROMACS that is done by its own pair search.
 
-**Not covered yet:**
+**Not covered in phase 1** (all but free energy were added in phase 2):
 
 - Lorentz-Berthelot combination rule for LJ-PME
 - Force-switch and potential-switch LJ modifiers
 - Twin-range cutoffs (rvdw < rcoulomb)
 - Free-energy perturbation (which GROMACS also runs on the CPU)
 - Triclinic boxes (the CPU list builder assumes a rectangular box)
+
+## Phase 2 details
+
+`GMX_GPU=Metal` is a GROMACS GPU backend alongside CUDA, HIP, SYCL and
+OpenCL. Build it with `scripts/build.sh --metal`, which installs to
+`./install-metal`, and run `gmx mdrun -nb gpu`.
+
+**Runtime layer** (`gpu_utils/metal_runtime.h`, `.mm`). This is a plain C++
+interface. All Objective-C lives in one `.mm` file, because Apple's
+`MacTypes.h` defines a global `Boolean` that clashes with GROMACS'
+`enum class Boolean`. The pieces:
+
+| GROMACS concept | Metal implementation |
+|---|---|
+| `DeviceStream` | an `MTLCommandQueue`; every operation is its own committed command buffer, executed in order |
+| `DeviceBuffer<T>` | `TypedMetalBuffer<T>`, a handle to a shared-storage `MTLBuffer` |
+| async H2D copy | host data snapshotted into a staging buffer at call time, then blitted in stream order |
+| async D2H copy | blit into a staging buffer; the `memcpy` to host memory happens at the next host sync with that stream (`synchronize`, `GpuEventSynchronizer::waitForEvent`/`isReady`) |
+| `GpuEventSynchronizer` | a value of a per-stream `MTLSharedEvent`; `enqueueWait` makes another queue wait for it on the GPU |
+| GPU timers | command-buffer `GPUStartTime`/`GPUEndTime` |
+| device detection | the system Metal device; GPU core count from the IORegistry; needs Apple7 or Metal 3 |
+
+**Kernels** (`nbnxm/metal/nbnxm_metal_kernels.metal`). These extend the
+phase 1 kernels and read GROMACS' own pair list and atom data directly. They
+are embedded in `libgromacs` and compiled when `mdrun` starts. Function
+constants select the flavour:
+
+- Electrostatics: plain cut-off, reaction-field, or analytical Ewald.
+  Tabulated Ewald requests map to analytical.
+- Twin cut-off (rvdw < rcoulomb).
+- LJ: cut-off with or without combination rules (geometric or LB),
+  force switch, potential switch, or LJ-PME with a geometric or LB grid.
+- Energies: on or off.
+- Pruning: fused prune against `rlistOuter`, plus the prune-only kernel
+  (first pass or rolling).
+
+The host code (`nbnxm_metal.cpp`) follows `nbnxm_ocl.cpp` step for step.
+The potential-switch force uses the derivative constants as CUDA and HIP do.
+
+**Still on the CPU.** PME, bonded interactions, update and constraints,
+GPU buffer operations, free energy and direct GPU communication. The
+capability flags in `gpu_utils/capabilities.h` say so, and `mdrun` plans
+around them, including PP–PME load balancing between the GPU non-bonded
+work and CPU PME.
+
+**Validation.** `scripts/validate-metal.sh` builds a 12,000-atom SPC/E
+water box (OPLS-AA, plus AMBER for the LB rule). It reruns the frames of a
+CPU trajectory with each flavour, using `-nb cpu` and `-nb gpu`, and also
+compares the pressure of a step-0 run, which checks forces through the
+virial. On an M4 Pro:
+
+| Flavour | max rel. ΔE_LJ | max rel. ΔE_Coul | max ΔP (bar) |
+|---|---|---|---|
+| Ewald | 1.5e-6 | 6.0e-6 | 0.09 |
+| Ewald, twin cut-off | 0.7e-6 | 4.6e-6 | 0.03 |
+| Reaction-field | 1.1e-6 | 9.4e-6 | 0.03 |
+| Plain cut-off | 0.9e-6 | 2.1e-6 | 0.07 |
+| LJ force switch | 1.1e-6 | 3.9e-6 | 0.13 |
+| LJ potential switch | 1.7e-6 | 3.6e-6 | 0.10 |
+| LJ-PME | 1.3e-6 | 5.7e-6 | 0.08 |
+| Ewald, LB rule | 0.9e-6 | 5.6e-6 | 0.03 |
+| LJ-PME, LB grid | 4.8e-6 | 7.9e-6 | 0.10 |
+
+A 4 ps NVT run of the same box (dynamic pruning, PME on the CPU) gives the
+same averages as the CPU build: T = 299.95 K vs 300.09 K, and the conserved
+energy agrees to 6e-5.
+
+**Performance.** SPC/E water, PME with rc = 1.0 nm, 2 fs steps, h-bond
+constraints, M4 Pro with 20 GPU cores, 14 OpenMP threads:
+
+| System | CPU only | Metal non-bonded + CPU PME | Speed-up |
+|---|---|---|---|
+| 12,165 atoms | 103 ns/day | 170 ns/day | 1.65× |
+| 97,320 atoms | 21.7 ns/day | 59.9 ns/day | 2.8× |
+
+At 97k atoms the GPU's non-bonded kernel takes 2.0 ms per step and rolling
+pruning 0.13 ms. PME, update and constraints now dominate CPU time, which is
+what phases 3 and 4 move to the GPU.
+
+**Known gaps:**
+
+- The `X / q H2D` GPU timer reads zero. Upload timing is probably not
+  attributed correctly yet.
+- GROMACS' unit tests and regression tests have not been run against the
+  Metal build.
+- Free-energy kernels are not implemented (`mdrun` keeps those on the CPU).

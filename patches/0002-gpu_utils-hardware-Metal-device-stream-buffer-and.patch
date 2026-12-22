@@ -1,0 +1,1663 @@
+From 14c94bdaa75ee4f0a230d9bc52dec319ee84501d Mon Sep 17 00:00:00 2001
+From: sachinmitwpu <sachinharle@mitwpu.edu.in>
+Date: Tue, 22 Dec 2026 09:23:08 +0530
+Subject: [PATCH 2/4] gpu_utils, hardware: Metal device, stream, buffer and 
+ event layer
+
+A plain C++ runtime interface (metal_runtime.h) over an Objective-C++
+implementation keeps Objective-C out of GROMACS headers. Streams are
+MTLCommandQueues with one command buffer per operation; buffers use shared
+storage; device-to-host copies land at host synchronization points; events
+are MTLSharedEvent signals so streams can wait on each other on the GPU.
+Timing uses command-buffer GPU timestamps. Device detection reports the
+system Metal device with its GPU core count.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/CMakeLists.txt          |   8 +
+ src/gromacs/gpu_utils/binary_information.cpp  |   4 +
+ src/gromacs/gpu_utils/device_context.h        |   9 +
+ .../gpu_utils/device_context_metal.cpp        |  27 +
+ src/gromacs/gpu_utils/device_event.h          |   2 +
+ src/gromacs/gpu_utils/device_event_metal.h    |  62 ++
+ src/gromacs/gpu_utils/device_stream.h         |  17 +
+ src/gromacs/gpu_utils/device_stream_metal.cpp |  49 ++
+ src/gromacs/gpu_utils/devicebuffer.h          |   2 +
+ src/gromacs/gpu_utils/devicebuffer_datatype.h |  37 ++
+ src/gromacs/gpu_utils/devicebuffer_metal.h    | 176 ++++++
+ src/gromacs/gpu_utils/gpu_utils.cpp           |   2 +-
+ src/gromacs/gpu_utils/gpuregiontimer_metal.h  |  68 ++
+ src/gromacs/gpu_utils/gputraits.h             |   2 +
+ src/gromacs/gpu_utils/gputraits_metal.h       |  62 ++
+ src/gromacs/gpu_utils/metal_runtime.h         | 158 +++++
+ src/gromacs/gpu_utils/metal_runtime.mm        | 587 ++++++++++++++++++
+ src/gromacs/gpu_utils/metalutils.h            |  24 +
+ src/gromacs/hardware/CMakeLists.txt           |   4 +
+ src/gromacs/hardware/device_information.h     |   8 +
+ .../hardware/device_management_metal.cpp      |  96 +++
+ src/gromacs/taskassignment/decidegpuusage.cpp |   3 +
+ 22 files changed, 1406 insertions(+), 1 deletion(-)
+ create mode 100644 src/gromacs/gpu_utils/device_context_metal.cpp
+ create mode 100644 src/gromacs/gpu_utils/device_event_metal.h
+ create mode 100644 src/gromacs/gpu_utils/device_stream_metal.cpp
+ create mode 100644 src/gromacs/gpu_utils/devicebuffer_metal.h
+ create mode 100644 src/gromacs/gpu_utils/gpuregiontimer_metal.h
+ create mode 100644 src/gromacs/gpu_utils/gputraits_metal.h
+ create mode 100644 src/gromacs/gpu_utils/metal_runtime.h
+ create mode 100644 src/gromacs/gpu_utils/metal_runtime.mm
+ create mode 100644 src/gromacs/gpu_utils/metalutils.h
+ create mode 100644 src/gromacs/hardware/device_management_metal.cpp
+
+diff --git a/src/gromacs/gpu_utils/CMakeLists.txt b/src/gromacs/gpu_utils/CMakeLists.txt
+index c2118e5..058aef8 100644
+--- a/src/gromacs/gpu_utils/CMakeLists.txt
++++ b/src/gromacs/gpu_utils/CMakeLists.txt
+@@ -81,6 +81,14 @@ elseif(GMX_GPU_HIP)
+         gpu_utils_hip.cpp
+         pmalloc_hip.cpp
+         )
++elseif(GMX_GPU_METAL)
++    gmx_add_libgromacs_sources(
++        device_context_metal.cpp
++        device_stream_metal.cpp
++        gpu_utils_impl.cpp
++        metal_runtime.mm
++        pmalloc.cpp
++        )
+ elseif(GMX_GPU_SYCL)
+     gmx_add_libgromacs_sources(
+         devicebuffer_sycl.cpp
+diff --git a/src/gromacs/gpu_utils/binary_information.cpp b/src/gromacs/gpu_utils/binary_information.cpp
+index a42efc8..a64d852 100644
+--- a/src/gromacs/gpu_utils/binary_information.cpp
++++ b/src/gromacs/gpu_utils/binary_information.cpp
+@@ -178,6 +178,10 @@ const char* getGpuImplementationString()
+         {
+             return "HIP";
+         }
++        else if (GMX_GPU_METAL)
++        {
++            return "Metal";
++        }
+         else if (GMX_GPU_SYCL)
+         {
+             if (GMX_SYCL_DPCPP)
+diff --git a/src/gromacs/gpu_utils/device_context.h b/src/gromacs/gpu_utils/device_context.h
+index 7c6b070..e1db160 100644
+--- a/src/gromacs/gpu_utils/device_context.h
++++ b/src/gromacs/gpu_utils/device_context.h
+@@ -94,6 +94,15 @@ private:
+     cl_context context_ = nullptr;
+ #endif
+ 
++#if GMX_GPU_METAL
++public:
++    //! The Metal device (an unretained id<MTLDevice> bridged to void*).
++    void* device() const { return device_; }
++
++private:
++    void* device_ = nullptr;
++#endif
++
+ #if GMX_GPU_SYCL
+ public:
+     //! Const getter
+diff --git a/src/gromacs/gpu_utils/device_context_metal.cpp b/src/gromacs/gpu_utils/device_context_metal.cpp
+new file mode 100644
+index 0000000..d4724b3
+--- /dev/null
++++ b/src/gromacs/gpu_utils/device_context_metal.cpp
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief Implements the DeviceContext for Metal.
++ *
++ * \ingroup module_gpu_utils
++ */
++#include "gmxpre.h"
++
++#include "device_context.h"
++
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/utility/exceptions.h"
++
++DeviceContext::DeviceContext(const DeviceInformation& deviceInfo) : deviceInfo_(deviceInfo)
++{
++    device_ = gmx::metal::defaultDevice();
++    if (!device_)
++    {
++        GMX_THROW(gmx::InternalError("No Metal device available"));
++    }
++}
++
++DeviceContext::~DeviceContext() = default;
+diff --git a/src/gromacs/gpu_utils/device_event.h b/src/gromacs/gpu_utils/device_event.h
+index 7f60aaf..fe17408 100644
+--- a/src/gromacs/gpu_utils/device_event.h
++++ b/src/gromacs/gpu_utils/device_event.h
+@@ -115,6 +115,8 @@ CLANG_DIAGNOSTIC_RESET
+ #    include "device_event_ocl.h"
+ #elif GMX_GPU_SYCL
+ #    include "device_event_sycl.h"
++#elif GMX_GPU_METAL
++#    include "device_event_metal.h"
+ #endif
+ 
+ #endif // GMX_GPU_UTILS_DEVICE_EVENT_H
+diff --git a/src/gromacs/gpu_utils/device_event_metal.h b/src/gromacs/gpu_utils/device_event_metal.h
+new file mode 100644
+index 0000000..89ceedb
+--- /dev/null
++++ b/src/gromacs/gpu_utils/device_event_metal.h
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef GMX_GPU_UTILS_DEVICE_EVENT_METAL_H
++#define GMX_GPU_UTILS_DEVICE_EVENT_METAL_H
++
++/*! \libinternal \file
++ *  \brief Implements a GpuEventSynchronizer backend for Metal (MTLSharedEvent based).
++ *
++ *  \inlibraryapi
++ *  \ingroup module_gpu_utils
++ */
++
++#include "gromacs/gpu_utils/device_stream.h"
++#include "gromacs/gpu_utils/gputraits_metal.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/utility/gmxassert.h"
++
++#ifndef DOXYGEN
++
++class DeviceEvent
++{
++public:
++    DeviceEvent() = default;
++    ~DeviceEvent() { reset(); }
++    DeviceEvent& operator=(const DeviceEvent&) = delete;
++    DeviceEvent(const DeviceEvent&)            = delete;
++    DeviceEvent& operator=(DeviceEvent&&)      = delete;
++    DeviceEvent(DeviceEvent&&)                 = delete;
++
++    inline void mark(const DeviceStream& deviceStream)
++    {
++        reset();
++        marker_ = gmx::metal::markStream(deviceStream.stream());
++    }
++    inline void wait()
++    {
++        GMX_RELEASE_ASSERT(isMarked(), "Can not wait for an unmarked event");
++        gmx::metal::waitMarker(marker_);
++    }
++    inline void enqueueWait(const DeviceStream& deviceStream)
++    {
++        GMX_RELEASE_ASSERT(isMarked(), "Can not enqueue an unmarked event");
++        gmx::metal::enqueueWaitForMarker(deviceStream.stream(), marker_);
++    }
++    inline bool isReady()
++    {
++        GMX_RELEASE_ASSERT(isMarked(), "Can not check the status of unmarked event");
++        return gmx::metal::isMarkerReady(marker_);
++    }
++    inline bool isMarked() const { return marker_.commandBuffer != nullptr; }
++    inline void reset() { gmx::metal::releaseMarker(&marker_); }
++
++private:
++    gmx::metal::Marker marker_;
++};
++
++#endif
++
++#endif
+diff --git a/src/gromacs/gpu_utils/device_stream.h b/src/gromacs/gpu_utils/device_stream.h
+index f71fa0e..8a9fb8a 100644
+--- a/src/gromacs/gpu_utils/device_stream.h
++++ b/src/gromacs/gpu_utils/device_stream.h
+@@ -63,6 +63,15 @@
+ 
+ struct DeviceInformation;
+ class DeviceContext;
++#if GMX_GPU_METAL
++namespace gmx
++{
++namespace metal
++{
++struct Stream;
++}
++} // namespace gmx
++#endif
+ 
+ //! Enumeration describing the priority with which a stream operates.
+ enum class DeviceStreamPriority : int
+@@ -158,6 +167,14 @@ private:
+ private:
+     cl_command_queue stream_ = nullptr;
+ 
++#elif GMX_GPU_METAL
++
++    //! The Metal stream (wraps an MTLCommandQueue, see metal_runtime.h).
++    gmx::metal::Stream* stream() const;
++
++private:
++    gmx::metal::Stream* stream_ = nullptr;
++
+ #endif
+ 
+     GMX_DISALLOW_COPY_MOVE_AND_ASSIGN(DeviceStream);
+diff --git a/src/gromacs/gpu_utils/device_stream_metal.cpp b/src/gromacs/gpu_utils/device_stream_metal.cpp
+new file mode 100644
+index 0000000..a37be33
+--- /dev/null
++++ b/src/gromacs/gpu_utils/device_stream_metal.cpp
+@@ -0,0 +1,49 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief Implements the DeviceStream for Metal.
++ *
++ * \ingroup module_gpu_utils
++ */
++#include "gmxpre.h"
++
++#include "device_stream.h"
++
++#include "gromacs/gpu_utils/device_context.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++
++DeviceStream::DeviceStream(const DeviceContext& /*deviceContext*/,
++                           DeviceStreamPriority /* priority */,
++                           const bool useTiming)
++{
++    stream_ = gmx::metal::createStream(useTiming);
++}
++
++DeviceStream::~DeviceStream()
++{
++    gmx::metal::destroyStream(stream_);
++    stream_ = nullptr;
++}
++
++gmx::metal::Stream* DeviceStream::stream() const
++{
++    return stream_;
++}
++
++bool DeviceStream::isValid() const
++{
++    return stream_ != nullptr;
++}
++
++void DeviceStream::synchronize() const
++{
++    gmx::metal::synchronizeStream(stream_);
++}
++
++void issueClFlushInStream(const DeviceStream& /*deviceStream*/)
++{
++    // Every Metal operation is committed when it is enqueued; nothing to flush.
++}
+diff --git a/src/gromacs/gpu_utils/devicebuffer.h b/src/gromacs/gpu_utils/devicebuffer.h
+index be708af..8f874bd 100644
+--- a/src/gromacs/gpu_utils/devicebuffer.h
++++ b/src/gromacs/gpu_utils/devicebuffer.h
+@@ -62,6 +62,8 @@
+ #    include "gromacs/gpu_utils/devicebuffer_ocl.h"
+ #elif GMX_GPU_SYCL
+ #    include "gromacs/gpu_utils/devicebuffer_sycl.h"
++#elif GMX_GPU_METAL
++#    include "gromacs/gpu_utils/devicebuffer_metal.h"
+ #else
+ #    error "devicebuffer.h included on non-GPU build!"
+ #endif
+diff --git a/src/gromacs/gpu_utils/devicebuffer_datatype.h b/src/gromacs/gpu_utils/devicebuffer_datatype.h
+index 3058500..25b6a6c 100644
+--- a/src/gromacs/gpu_utils/devicebuffer_datatype.h
++++ b/src/gromacs/gpu_utils/devicebuffer_datatype.h
+@@ -94,6 +94,43 @@ public:
+ template<typename ValueType>
+ using DeviceBuffer = TypedClMemory<ValueType>;
+ 
++#elif GMX_GPU_METAL
++
++/*! \libinternal \brief
++ * A typed handle to a Metal buffer (a retained id<MTLBuffer> bridged to void*).
++ *
++ * Like the OpenCL wrapper it has no ownership semantics: allocate and free it
++ * with allocateDeviceBuffer() and freeDeviceBuffer().
++ */
++template<typename ValueType>
++class TypedMetalBuffer
++{
++private:
++    void* handle_ = nullptr;
++
++public:
++    TypedMetalBuffer() = default;
++    TypedMetalBuffer(std::nullptr_t /*nullPtr*/) : handle_(nullptr) {}
++    TypedMetalBuffer(void* handle) : handle_(handle) {}
++    TypedMetalBuffer& operator=(std::nullptr_t /*nullPtr*/)
++    {
++        handle_ = nullptr;
++        return *this;
++    }
++    TypedMetalBuffer& operator=(void* handle)
++    {
++        handle_ = handle;
++        return *this;
++    }
++    void* handle() const { return handle_; }
++    explicit operator bool() const { return handle_ != nullptr; }
++    bool operator==(std::nullptr_t) const { return handle_ == nullptr; }
++    bool operator!=(std::nullptr_t) const { return handle_ != nullptr; }
++};
++
++template<typename ValueType>
++using DeviceBuffer = TypedMetalBuffer<ValueType>;
++
+ #elif GMX_GPU_SYCL
+ 
+ /*! \libinternal \brief
+diff --git a/src/gromacs/gpu_utils/devicebuffer_metal.h b/src/gromacs/gpu_utils/devicebuffer_metal.h
+new file mode 100644
+index 0000000..905e51e
+--- /dev/null
++++ b/src/gromacs/gpu_utils/devicebuffer_metal.h
+@@ -0,0 +1,176 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef GMX_GPU_UTILS_DEVICEBUFFER_METAL_H
++#define GMX_GPU_UTILS_DEVICEBUFFER_METAL_H
++
++/*! \libinternal \file
++ *  \brief Implements the DeviceBuffer type and routines for Metal.
++ *
++ *  \inlibraryapi
++ *  \ingroup module_gpu_utils
++ */
++
++#include <cstring>
++
++#include "gromacs/gpu_utils/device_context.h"
++#include "gromacs/gpu_utils/device_stream.h"
++#include "gromacs/gpu_utils/devicebuffer_datatype.h"
++#include "gromacs/gpu_utils/gpu_utils.h" //only for GpuApiCallBehavior
++#include "gromacs/gpu_utils/gputraits_metal.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/utility/fatalerror.h"
++#include "gromacs/utility/gmxassert.h"
++
++template<typename ValueType>
++void allocateDeviceBuffer(DeviceBuffer<ValueType>* buffer, size_t numValues, const DeviceContext& /*deviceContext*/)
++{
++    GMX_ASSERT(buffer, "needs a buffer pointer");
++    *buffer = gmx::metal::allocateBuffer(numValues * sizeof(ValueType));
++}
++
++template<typename ValueType>
++void freeDeviceBuffer(DeviceBuffer<ValueType>* buffer)
++{
++    GMX_ASSERT(buffer, "needs a buffer pointer");
++    if (*buffer)
++    {
++        gmx::metal::releaseBuffer(buffer->handle());
++        *buffer = nullptr;
++    }
++}
++
++template<typename ValueType>
++void copyToDeviceBuffer(DeviceBuffer<ValueType>* buffer,
++                        const ValueType*         hostBuffer,
++                        size_t                   startingOffset,
++                        size_t                   numValues,
++                        const DeviceStream&      deviceStream,
++                        GpuApiCallBehavior       transferKind,
++                        CommandEvent*            timingEvent)
++{
++    if (numValues == 0)
++    {
++        return;
++    }
++    GMX_ASSERT(buffer && *buffer, "needs a buffer");
++    GMX_ASSERT(hostBuffer, "needs a host buffer pointer");
++    gmx::metal::copyToBuffer(deviceStream.stream(),
++                             buffer->handle(),
++                             startingOffset * sizeof(ValueType),
++                             hostBuffer,
++                             numValues * sizeof(ValueType),
++                             transferKind == GpuApiCallBehavior::Sync,
++                             timingEvent);
++}
++
++template<typename ValueType>
++void copyFromDeviceBuffer(ValueType*               hostBuffer,
++                          DeviceBuffer<ValueType>* buffer,
++                          size_t                   startingOffset,
++                          size_t                   numValues,
++                          const DeviceStream&      deviceStream,
++                          GpuApiCallBehavior       transferKind,
++                          CommandEvent*            timingEvent)
++{
++    if (numValues == 0)
++    {
++        return;
++    }
++    GMX_ASSERT(buffer && *buffer, "needs a buffer");
++    GMX_ASSERT(hostBuffer, "needs a host buffer pointer");
++    gmx::metal::copyFromBuffer(deviceStream.stream(),
++                               hostBuffer,
++                               buffer->handle(),
++                               startingOffset * sizeof(ValueType),
++                               numValues * sizeof(ValueType),
++                               transferKind == GpuApiCallBehavior::Sync,
++                               timingEvent);
++}
++
++template<typename ValueType>
++void copyBetweenDeviceBuffers(DeviceBuffer<ValueType>* destinationDeviceBuffer,
++                              DeviceBuffer<ValueType>* sourceDeviceBuffer,
++                              size_t                   numValues,
++                              const DeviceStream&      deviceStream,
++                              GpuApiCallBehavior       transferKind,
++                              CommandEvent*            timingEvent)
++{
++    gmx::metal::copyBetweenBuffers(deviceStream.stream(),
++                                   destinationDeviceBuffer->handle(),
++                                   sourceDeviceBuffer->handle(),
++                                   numValues * sizeof(ValueType),
++                                   transferKind == GpuApiCallBehavior::Sync,
++                                   timingEvent);
++}
++
++template<typename ValueType>
++void clearDeviceBufferAsync(DeviceBuffer<ValueType>* buffer,
++                            size_t                   startingOffset,
++                            size_t                   numValues,
++                            const DeviceStream&      deviceStream)
++{
++    if (numValues == 0)
++    {
++        return;
++    }
++    GMX_ASSERT(buffer && *buffer, "needs a buffer");
++    gmx::metal::clearBuffer(deviceStream.stream(),
++                            buffer->handle(),
++                            startingOffset * sizeof(ValueType),
++                            numValues * sizeof(ValueType));
++}
++
++CLANG_DIAGNOSTIC_IGNORE("-Wunused-template")
++
++template<typename T>
++static bool checkDeviceBuffer(DeviceBuffer<T> buffer, int requiredSize)
++{
++    const size_t requiredSizeBytes = requiredSize * sizeof(T);
++    const size_t sizeBytes         = gmx::metal::bufferLength(buffer.handle());
++    GMX_ASSERT(sizeBytes >= requiredSizeBytes,
++               "Number of atoms in device buffer is smaller then required size.");
++    return sizeBytes >= requiredSizeBytes;
++}
++
++template<typename ValueType>
++void initParamLookupTable(DeviceBuffer<ValueType>* deviceBuffer,
++                          DeviceTexture* /* deviceTexture */,
++                          const ValueType*     hostBuffer,
++                          int                  numValues,
++                          const DeviceContext& deviceContext,
++                          const DeviceStream& /* deviceStream */)
++{
++    if (numValues == 0)
++    {
++        return;
++    }
++    GMX_ASSERT(hostBuffer, "Host buffer should be specified.");
++    allocateDeviceBuffer(deviceBuffer, numValues, deviceContext);
++    // Shared storage: the host can write the contents directly before any use.
++    std::memcpy(gmx::metal::bufferContents(deviceBuffer->handle()), hostBuffer, numValues * sizeof(ValueType));
++}
++
++template<typename ValueType>
++void destroyParamLookupTable(DeviceBuffer<ValueType>* deviceBuffer, const DeviceTexture& /* deviceTexture */)
++{
++    freeDeviceBuffer(deviceBuffer);
++}
++
++template<typename ValueType>
++ValueType* asMpiPointer(DeviceBuffer<ValueType>& /*buffer*/)
++{
++    gmx_fatal(FARGS, "GPU-aware MPI is not supported with the Metal backend.");
++}
++
++template<typename ValueType>
++void setMpiPointer(DeviceBuffer<ValueType>& /* buffer */, ValueType* /* ptr */)
++{
++    gmx_fatal(FARGS, "GPU-aware MPI is not supported with the Metal backend.");
++}
++
++CLANG_DIAGNOSTIC_RESET
++
++#endif
+diff --git a/src/gromacs/gpu_utils/gpu_utils.cpp b/src/gromacs/gpu_utils/gpu_utils.cpp
+index bce34c2..3ee2567 100644
+--- a/src/gromacs/gpu_utils/gpu_utils.cpp
++++ b/src/gromacs/gpu_utils/gpu_utils.cpp
+@@ -72,7 +72,7 @@ bool decideGpuTimingsUsage()
+          * to avoid any possible overhead. */
+         return (std::getenv("GMX_ENABLE_GPU_TIMING") != nullptr);
+     }
+-    else if (GMX_GPU_OPENCL)
++    else if (GMX_GPU_OPENCL || GMX_GPU_METAL)
+     {
+         return (std::getenv("GMX_DISABLE_GPU_TIMING") == nullptr);
+     }
+diff --git a/src/gromacs/gpu_utils/gpuregiontimer_metal.h b/src/gromacs/gpu_utils/gpuregiontimer_metal.h
+new file mode 100644
+index 0000000..7714b7f
+--- /dev/null
++++ b/src/gromacs/gpu_utils/gpuregiontimer_metal.h
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef GMX_GPU_UTILS_GPUREGIONTIMER_METAL_H
++#define GMX_GPU_UTILS_GPUREGIONTIMER_METAL_H
++
++/*! \libinternal \file
++ *  \brief Implements the GPU region timer for Metal, from command-buffer GPU timestamps.
++ *
++ *  \inlibraryapi
++ *  \ingroup module_gpu_utils
++ */
++
++#include <array>
++
++#include "gromacs/gpu_utils/gputraits_metal.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/utility/gmxassert.h"
++
++#include "gpuregiontimer.h"
++
++class DeviceStream;
++
++class GpuRegionTimerImpl
++{
++    std::array<CommandEvent, 10> events_ = { { nullptr } };
++    size_t                       currentEvent_ = 0;
++
++public:
++    GpuRegionTimerImpl()                              = default;
++    ~GpuRegionTimerImpl()                             = default;
++    GpuRegionTimerImpl(const GpuRegionTimerImpl&)     = delete;
++    GpuRegionTimerImpl& operator=(GpuRegionTimerImpl&&) = delete;
++    GpuRegionTimerImpl(GpuRegionTimerImpl&&)            = delete;
++
++    inline void openTimingRegion(const DeviceStream& /*unused*/) {}
++    inline void closeTimingRegion(const DeviceStream& /*unused*/) {}
++    inline double getLastRangeTime()
++    {
++        double milliseconds = 0.0;
++        for (size_t i = 0; i < currentEvent_; i++)
++        {
++            milliseconds += gmx::metal::timingEventMilliseconds(events_[i]);
++        }
++        reset();
++        return milliseconds;
++    }
++    inline void reset()
++    {
++        for (size_t i = 0; i < currentEvent_; i++)
++        {
++            gmx::metal::releaseTimingEvent(events_[i]);
++        }
++        currentEvent_ = 0;
++        events_.fill(nullptr);
++    }
++    inline CommandEvent* fetchNextEvent()
++    {
++        GMX_ASSERT(currentEvent_ < events_.size(), "Increase c_maxEventNumber_ if needed");
++        return &events_[currentEvent_++];
++    }
++};
++
++using GpuRegionTimer = GpuRegionTimerWrapper<GpuRegionTimerImpl>;
++
++#endif
+diff --git a/src/gromacs/gpu_utils/gputraits.h b/src/gromacs/gpu_utils/gputraits.h
+index eddc438..098e46a 100644
+--- a/src/gromacs/gpu_utils/gputraits.h
++++ b/src/gromacs/gpu_utils/gputraits.h
+@@ -54,6 +54,8 @@
+ #    include "gromacs/gpu_utils/gputraits_sycl.h"
+ #elif GMX_GPU_HIP
+ #    include "gromacs/gpu_utils/gputraits_hip.h"
++#elif GMX_GPU_METAL
++#    include "gromacs/gpu_utils/gputraits_metal.h"
+ #else
+ 
+ #    define GMX_HOST_ATTRIBUTE
+diff --git a/src/gromacs/gpu_utils/gputraits_metal.h b/src/gromacs/gpu_utils/gputraits_metal.h
+new file mode 100644
+index 0000000..9e56900
+--- /dev/null
++++ b/src/gromacs/gpu_utils/gputraits_metal.h
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef GMX_GPU_UTILS_GPUTRAITS_METAL_H
++#define GMX_GPU_UTILS_GPUTRAITS_METAL_H
++
++/*! \libinternal \file
++ *  \brief Declares the Metal type traits.
++ *
++ *  \inlibraryapi
++ *  \ingroup module_gpu_utils
++ */
++
++#include <cassert>
++#include <cstddef>
++
++#include "gromacs/utility/vectypes.h"
++
++#define GMX_HOST_ATTRIBUTE
++#define GMX_DEVICE_ATTRIBUTE
++#define GMX_HOSTDEVICE_ATTRIBUTE GMX_HOST_ATTRIBUTE GMX_DEVICE_ATTRIBUTE
++#if !defined(NDEBUG)
++#    define GMX_DEVICE_ASSERT(condition) assert(condition)
++#else
++#    define GMX_DEVICE_ASSERT(condition)
++#endif
++
++//! Textures are not used by the Metal backend.
++using DeviceTexture = void*;
++
++//! A timing event: a retained MTLCommandBuffer handle (see metal_runtime.h).
++using CommandEvent = void*;
++
++//! Host-side counterparts of the MSL vector types, with matching size and alignment.
++struct alignas(8) Float2
++{
++    float x, y;
++};
++using Float3 = gmx::RVec;
++struct alignas(16) Float4
++{
++    float x, y, z, w;
++};
++struct alignas(16) Int4
++{
++    int x, y, z, w;
++};
++
++/*! \internal \brief Launch configuration, in OpenCL/CUDA terms (gridSize counts threadgroups). */
++struct KernelLaunchConfig
++{
++    size_t gridSize[3]      = { 1, 1, 1 };
++    size_t blockSize[3]     = { 1, 1, 1 };
++    size_t sharedMemorySize = 0;
++};
++
++//! Metal buffers cannot be embedded in other buffers.
++static constexpr bool c_canEmbedBuffers = false;
++
++#endif
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+new file mode 100644
+index 0000000..89b97e7
+--- /dev/null
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -0,0 +1,158 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief Plain C++ interface to the Metal runtime used by the Metal GPU backend.
++ *
++ * Objective-C types never appear here, so this header can be included from
++ * ordinary C++ translation units. Metal objects travel as opaque handles
++ * (retained Objective-C objects bridged to void*); the implementation lives
++ * in metal_runtime.mm.
++ *
++ * Execution model:
++ *  - A DeviceStream owns one MTLCommandQueue. Every enqueued operation is
++ *    encoded in its own command buffer and committed at once, so work runs in
++ *    submission order with Metal's automatic hazard tracking.
++ *  - Buffers use shared storage (unified memory).
++ *  - Host-to-device copies snapshot the host data into a staging buffer at
++ *    call time and blit it in stream order.
++ *  - Device-to-host copies blit into a staging buffer in stream order; the
++ *    copy into host memory happens when the host synchronizes with the stream
++ *    or with an event marked after the copy.
++ *  - Events are MTLSharedEvent signals, so one stream can wait for another on
++ *    the GPU without blocking the host.
++ *
++ * \ingroup module_gpu_utils
++ */
++#ifndef GMX_GPU_UTILS_METAL_RUNTIME_H
++#define GMX_GPU_UTILS_METAL_RUNTIME_H
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace gmx
++{
++namespace metal
++{
++
++struct Stream;
++
++//! Basic description of the system's Metal device.
++struct DeviceDescription
++{
++    bool        found = false;
++    std::string name;
++    uint64_t    registryId                = 0;
++    uint64_t    recommendedMaxWorkingSet  = 0;
++    uint64_t    maxBufferLength           = 0;
++    int         maxThreadsPerThreadgroup  = 0;
++    bool        supportsApple7            = false; //!< needed for atomic_float and SIMD-group ops
++    bool        hasUnifiedMemory          = false;
++    int         gpuCoreCount              = 0; //!< from the IORegistry; 0 if unknown
++};
++
++//! Query the default (system) Metal device.
++DeviceDescription describeDefaultDevice();
++
++//! The default device as a bridged, unretained id<MTLDevice>. Never released.
++void* defaultDevice();
++
++//! \name Buffers (handles are retained id<MTLBuffer>)
++//! \{
++void*  allocateBuffer(size_t bytes);
++void   releaseBuffer(void* buffer);
++size_t bufferLength(void* buffer);
++void*  bufferContents(void* buffer);
++//! \}
++
++//! \name Streams
++//! \{
++Stream* createStream(bool useTiming);
++void    destroyStream(Stream* stream);
++//! Block until all work in the stream is done and pending device-to-host copies have landed.
++void synchronizeStream(Stream* stream);
++//! \}
++
++//! \name Stream-ordered memory operations. \p timingEvent, when not null, receives a retained command buffer.
++//! \{
++void copyToBuffer(Stream* stream, void* buffer, size_t offset, const void* host, size_t bytes, bool sync, void** timingEvent);
++void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, size_t bytes, bool sync, void** timingEvent);
++void copyBetweenBuffers(Stream* stream, void* dst, void* src, size_t bytes, bool sync, void** timingEvent);
++void clearBuffer(Stream* stream, void* buffer, size_t offset, size_t bytes);
++//! \}
++
++//! A synchronization point recorded in a stream.
++struct Marker
++{
++    Stream*  stream = nullptr;
++    uint64_t value  = 0; //!< shared-event value signalled at this point
++    uint64_t seq    = 0; //!< submission sequence number of the marker
++    void*    commandBuffer = nullptr; //!< retained
++};
++
++Marker markStream(Stream* stream);
++void   waitMarker(const Marker& marker);
++bool   isMarkerReady(const Marker& marker);
++void   enqueueWaitForMarker(Stream* waitingStream, const Marker& marker);
++void   releaseMarker(Marker* marker);
++
++//! Whether all work submitted to \p stream has completed and its device-to-host copies have landed.
++bool isStreamIdle(Stream* stream);
++
++//! \name Kernels
++//! \{
++//! Compile Metal Shading Language source; returns a retained id<MTLLibrary>.
++void* compileLibrary(const char* source);
++
++//! A function-constant value used to specialize a kernel.
++struct FunctionConstant
++{
++    int  index;
++    bool isBool; //!< bool constant if true, int constant otherwise
++    int  value;
++};
++
++/*! \brief Create a compute pipeline (retained id<MTLComputePipelineState>) for kernel \p name.
++ *
++ * Throws if the pipeline cannot run \p threadsPerGroup threads per threadgroup
++ * or its SIMD-group width differs from \p requiredSimdWidth.
++ */
++void* makePipeline(void*                   library,
++                   const char*             name,
++                   const FunctionConstant* constants,
++                   int                     numConstants,
++                   int                     requiredSimdWidth,
++                   int                     threadsPerGroup);
++
++//! Release a retained Metal object (library or pipeline).
++void releaseObject(void* object);
++
++//! One kernel argument: either a buffer handle or inline bytes (at most 4 KiB).
++struct KernelArg
++{
++    void*       buffer = nullptr;
++    const void* bytes  = nullptr;
++    size_t      size   = 0;
++};
++
++//! Enqueue a 1D dispatch of \p numGroups threadgroups; argument i binds to [[buffer(i)]].
++void dispatch(Stream*          stream,
++              void*            pipeline,
++              const KernelArg* args,
++              int              numArgs,
++              size_t           numGroups,
++              size_t           threadsPerGroup,
++              void**           timingEvent);
++//! \}
++
++//! GPU time in ms of a timing event (a retained command buffer); waits for it to complete.
++double timingEventMilliseconds(void* timingEvent);
++void   releaseTimingEvent(void* timingEvent);
++
++} // namespace metal
++} // namespace gmx
++
++#endif
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+new file mode 100644
+index 0000000..961e98d
+--- /dev/null
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -0,0 +1,587 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief Metal runtime implementation for the Metal GPU backend.
++ *
++ * \ingroup module_gpu_utils
++ */
++#include "gmxpre.h"
++
++#import <Metal/Metal.h>
++
++#include <deque>
++#include <mutex>
++
++#include "metal_runtime.h"
++
++#import <Foundation/Foundation.h>
++#include <IOKit/IOKitLib.h>
++
++#include <algorithm>
++#include <cstring>
++#include <string>
++
++#include "gromacs/utility/exceptions.h"
++#include "gromacs/utility/gmxassert.h"
++
++namespace gmx
++{
++namespace metal
++{
++
++struct PendingHostCopy
++{
++    void*                host;
++    id<MTLBuffer>        staging;
++    size_t               bytes;
++    id<MTLCommandBuffer> commandBuffer;
++    uint64_t             seq;
++};
++
++struct Stream
++{
++    id<MTLCommandQueue>         queue;
++    id<MTLSharedEvent>          event;
++    uint64_t                    eventValue = 0;
++    uint64_t                    seq        = 0; //!< number of command buffers committed
++    id<MTLCommandBuffer>        lastCommitted;
++    std::deque<PendingHostCopy> pending;
++    std::mutex                  mutex;
++    bool                        useTiming = false;
++};
++
++namespace
++{
++
++void throwOnError(NSError* err, const char* what)
++{
++    if (err)
++    {
++        GMX_THROW(InternalError(std::string(what) + ": " + err.localizedDescription.UTF8String));
++    }
++}
++
++id<MTLDevice> device()
++{
++    static id<MTLDevice> s_device = MTLCreateSystemDefaultDevice();
++    return s_device;
++}
++
++void checkCommandBuffer(id<MTLCommandBuffer> cb)
++{
++    if (cb.status == MTLCommandBufferStatusError)
++    {
++        std::string msg = "Metal command buffer failed";
++        if (cb.error)
++        {
++            msg += ": ";
++            msg += cb.error.localizedDescription.UTF8String;
++        }
++        GMX_THROW(InternalError(msg));
++    }
++}
++
++//! Land pending device-to-host copies submitted at or before \p upToSeq. Caller holds the mutex.
++void flushPendingLocked(Stream* stream, uint64_t upToSeq)
++{
++    while (!stream->pending.empty() && stream->pending.front().seq <= upToSeq)
++    {
++        PendingHostCopy& p = stream->pending.front();
++        [p.commandBuffer waitUntilCompleted];
++        checkCommandBuffer(p.commandBuffer);
++        std::memcpy(p.host, p.staging.contents, p.bytes);
++        stream->pending.pop_front();
++    }
++}
++
++//! Whether every pending copy at or before \p upToSeq has completed. Caller holds the mutex.
++bool pendingCompletedLocked(Stream* stream, uint64_t upToSeq)
++{
++    for (const auto& p : stream->pending)
++    {
++        if (p.seq > upToSeq)
++        {
++            break;
++        }
++        if (p.commandBuffer.status < MTLCommandBufferStatusCompleted)
++        {
++            return false;
++        }
++    }
++    return true;
++}
++
++//! Number of GPU cores of the (first) Apple GPU, read from the IORegistry; 0 if unknown.
++int queryGpuCoreCount()
++{
++    io_iterator_t iterator;
++    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &iterator) != KERN_SUCCESS)
++    {
++        return 0;
++    }
++    int         count = 0;
++    io_object_t service;
++    while (count == 0 && (service = IOIteratorNext(iterator)) != 0)
++    {
++        CFTypeRef property = IORegistryEntryCreateCFProperty(
++                service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
++        if (property)
++        {
++            if (CFGetTypeID(property) == CFNumberGetTypeID())
++            {
++                CFNumberGetValue(static_cast<CFNumberRef>(property), kCFNumberIntType, &count);
++            }
++            CFRelease(property);
++        }
++        IOObjectRelease(service);
++    }
++    IOObjectRelease(iterator);
++    return count;
++}
++
++} // namespace
++
++DeviceDescription describeDefaultDevice()
++{
++    DeviceDescription d;
++    @autoreleasepool
++    {
++        id<MTLDevice> dev = device();
++        if (!dev)
++        {
++            return d;
++        }
++        d.found                    = true;
++        d.name                     = dev.name.UTF8String;
++        d.registryId               = dev.registryID;
++        d.recommendedMaxWorkingSet = dev.recommendedMaxWorkingSetSize;
++        d.maxBufferLength          = dev.maxBufferLength;
++        d.maxThreadsPerThreadgroup = static_cast<int>(dev.maxThreadsPerThreadgroup.width);
++        // The kernels need SIMD-group functions and float atomics: Apple7 (M1/A14)
++        // or newer, or any Metal 3 GPU (which includes the paravirtual device of macOS VMs).
++        d.supportsApple7 = [dev supportsFamily:MTLGPUFamilyApple7] || [dev supportsFamily:MTLGPUFamilyMetal3];
++        d.hasUnifiedMemory         = dev.hasUnifiedMemory;
++        d.gpuCoreCount             = queryGpuCoreCount();
++    }
++    return d;
++}
++
++void* defaultDevice()
++{
++    return (__bridge void*)device();
++}
++
++void* allocateBuffer(size_t bytes)
++{
++    // Metal refuses zero-length buffers; GROMACS does allocate empty ones.
++    id<MTLBuffer> b = [device() newBufferWithLength:std::max<size_t>(bytes, 16)
++                                            options:MTLResourceStorageModeShared];
++    if (!b)
++    {
++        GMX_THROW(InternalError("Metal buffer allocation of " + std::to_string(bytes) + " bytes failed"));
++    }
++    return (__bridge_retained void*)b;
++}
++
++void releaseBuffer(void* buffer)
++{
++    if (buffer)
++    {
++        id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)buffer;
++        (void)b;
++    }
++}
++
++size_t bufferLength(void* buffer)
++{
++    return buffer ? ((__bridge id<MTLBuffer>)buffer).length : 0;
++}
++
++void* bufferContents(void* buffer)
++{
++    return buffer ? ((__bridge id<MTLBuffer>)buffer).contents : nullptr;
++}
++
++Stream* createStream(bool useTiming)
++{
++    auto* s      = new Stream;
++    s->queue     = [device() newCommandQueue];
++    s->event     = [device() newSharedEvent];
++    s->useTiming = useTiming;
++    if (!s->queue || !s->event)
++    {
++        delete s;
++        GMX_THROW(InternalError("Failed to create a Metal command queue"));
++    }
++    return s;
++}
++
++void destroyStream(Stream* stream)
++{
++    if (stream)
++    {
++        synchronizeStream(stream);
++        delete stream;
++    }
++}
++
++namespace
++{
++
++id<MTLCommandBuffer> beginCommandBuffer(Stream* stream)
++{
++    // Retained references: GROMACS may drop its handles before the GPU is done.
++    id<MTLCommandBuffer> cb = [stream->queue commandBuffer];
++    if (!cb)
++    {
++        GMX_THROW(InternalError("Failed to create a Metal command buffer"));
++    }
++    return cb;
++}
++
++void commitCommandBuffer(Stream* stream, id<MTLCommandBuffer> cb, void** timingEvent)
++{
++    std::lock_guard<std::mutex> lock(stream->mutex);
++    [cb commit];
++    stream->lastCommitted = cb;
++    stream->seq++;
++    if (timingEvent)
++    {
++        *timingEvent = (__bridge_retained void*)cb;
++    }
++}
++
++} // namespace
++
++void synchronizeStream(Stream* stream)
++{
++    @autoreleasepool
++    {
++        std::lock_guard<std::mutex> lock(stream->mutex);
++        if (stream->lastCommitted)
++        {
++            [stream->lastCommitted waitUntilCompleted];
++            checkCommandBuffer(stream->lastCommitted);
++        }
++        flushPendingLocked(stream, stream->seq);
++    }
++}
++
++void copyToBuffer(Stream* stream, void* buffer, size_t offset, const void* host, size_t bytes, bool sync, void** timingEvent)
++{
++    if (bytes == 0)
++    {
++        return;
++    }
++    @autoreleasepool
++    {
++        // Snapshot the host data now; the blit runs in stream order.
++        id<MTLBuffer> staging = [device() newBufferWithBytes:host
++                                                      length:bytes
++                                                     options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer]; // retains staging
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        [blit copyFromBuffer:staging
++                 sourceOffset:0
++                     toBuffer:(__bridge id<MTLBuffer>)buffer
++            destinationOffset:offset
++                         size:bytes];
++        [blit endEncoding];
++        commitCommandBuffer(stream, cb, timingEvent);
++        if (sync)
++        {
++            [cb waitUntilCompleted];
++            checkCommandBuffer(cb);
++        }
++    }
++}
++
++void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, size_t bytes, bool sync, void** timingEvent)
++{
++    if (bytes == 0)
++    {
++        return;
++    }
++    @autoreleasepool
++    {
++        id<MTLBuffer> staging = [device() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer];
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        [blit copyFromBuffer:(__bridge id<MTLBuffer>)buffer
++                 sourceOffset:offset
++                     toBuffer:staging
++            destinationOffset:0
++                         size:bytes];
++        [blit endEncoding];
++
++        std::lock_guard<std::mutex> lock(stream->mutex);
++        [cb commit];
++        stream->lastCommitted = cb;
++        stream->seq++;
++        if (timingEvent)
++        {
++            *timingEvent = (__bridge_retained void*)cb;
++        }
++        stream->pending.push_back({ host, staging, bytes, cb, stream->seq });
++        if (sync)
++        {
++            flushPendingLocked(stream, stream->seq);
++        }
++    }
++}
++
++void copyBetweenBuffers(Stream* stream, void* dst, void* src, size_t bytes, bool sync, void** timingEvent)
++{
++    if (bytes == 0)
++    {
++        return;
++    }
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer>      cb   = beginCommandBuffer(stream);
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        [blit copyFromBuffer:(__bridge id<MTLBuffer>)src
++                 sourceOffset:0
++                     toBuffer:(__bridge id<MTLBuffer>)dst
++            destinationOffset:0
++                         size:bytes];
++        [blit endEncoding];
++        commitCommandBuffer(stream, cb, timingEvent);
++        if (sync)
++        {
++            [cb waitUntilCompleted];
++            checkCommandBuffer(cb);
++        }
++    }
++}
++
++void clearBuffer(Stream* stream, void* buffer, size_t offset, size_t bytes)
++{
++    if (bytes == 0)
++    {
++        return;
++    }
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer>      cb   = beginCommandBuffer(stream);
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        [blit fillBuffer:(__bridge id<MTLBuffer>)buffer range:NSMakeRange(offset, bytes) value:0];
++        [blit endEncoding];
++        commitCommandBuffer(stream, cb, nullptr);
++    }
++}
++
++Marker markStream(Stream* stream)
++{
++    Marker m;
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer> cb = [stream->queue commandBuffer];
++        std::lock_guard<std::mutex> lock(stream->mutex);
++        m.stream = stream;
++        m.value  = ++stream->eventValue;
++        [cb encodeSignalEvent:stream->event value:m.value];
++        [cb commit];
++        stream->lastCommitted = cb;
++        m.seq                 = ++stream->seq;
++        m.commandBuffer       = (__bridge_retained void*)cb;
++    }
++    return m;
++}
++
++void waitMarker(const Marker& marker)
++{
++    GMX_RELEASE_ASSERT(marker.commandBuffer, "Can not wait for an unmarked event");
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
++        [cb waitUntilCompleted];
++        checkCommandBuffer(cb);
++        std::lock_guard<std::mutex> lock(marker.stream->mutex);
++        flushPendingLocked(marker.stream, marker.seq);
++    }
++}
++
++bool isMarkerReady(const Marker& marker)
++{
++    GMX_RELEASE_ASSERT(marker.commandBuffer, "Can not check the status of an unmarked event");
++    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
++    if (cb.status < MTLCommandBufferStatusCompleted)
++    {
++        return false;
++    }
++    checkCommandBuffer(cb);
++    std::lock_guard<std::mutex> lock(marker.stream->mutex);
++    if (!pendingCompletedLocked(marker.stream, marker.seq))
++    {
++        return false;
++    }
++    flushPendingLocked(marker.stream, marker.seq);
++    return true;
++}
++
++void enqueueWaitForMarker(Stream* waitingStream, const Marker& marker)
++{
++    GMX_RELEASE_ASSERT(marker.commandBuffer, "Can not enqueue a wait for an unmarked event");
++    if (waitingStream == marker.stream)
++    {
++        return; // same queue: already ordered
++    }
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer> cb = beginCommandBuffer(waitingStream);
++        [cb encodeWaitForEvent:marker.stream->event value:marker.value];
++        commitCommandBuffer(waitingStream, cb, nullptr);
++    }
++}
++
++void releaseMarker(Marker* marker)
++{
++    if (marker->commandBuffer)
++    {
++        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)marker->commandBuffer;
++        (void)cb;
++    }
++    *marker = Marker{};
++}
++
++bool isStreamIdle(Stream* stream)
++{
++    std::lock_guard<std::mutex> lock(stream->mutex);
++    if (stream->lastCommitted && stream->lastCommitted.status < MTLCommandBufferStatusCompleted)
++    {
++        return false;
++    }
++    if (stream->lastCommitted)
++    {
++        checkCommandBuffer(stream->lastCommitted);
++    }
++    flushPendingLocked(stream, stream->seq);
++    return true;
++}
++
++void* compileLibrary(const char* source)
++{
++    @autoreleasepool
++    {
++        MTLCompileOptions* opts = [MTLCompileOptions new];
++        opts.languageVersion    = MTLLanguageVersion3_1;
++        opts.mathMode           = MTLMathModeFast;
++        NSError*       err      = nil;
++        id<MTLLibrary> lib = [device() newLibraryWithSource:@(source) options:opts error:&err];
++        if (!lib)
++        {
++            throwOnError(err, "Failed to compile Metal kernels");
++            GMX_THROW(InternalError("Failed to compile Metal kernels"));
++        }
++        return (__bridge_retained void*)lib;
++    }
++}
++
++void* makePipeline(void*                   library,
++                   const char*             name,
++                   const FunctionConstant* constants,
++                   int                     numConstants,
++                   int                     requiredSimdWidth,
++                   int                     threadsPerGroup)
++{
++    @autoreleasepool
++    {
++        MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
++        for (int i = 0; i < numConstants; i++)
++        {
++            if (constants[i].isBool)
++            {
++                const bool v = constants[i].value != 0;
++                [fc setConstantValue:&v type:MTLDataTypeBool atIndex:constants[i].index];
++            }
++            else
++            {
++                const int v = constants[i].value;
++                [fc setConstantValue:&v type:MTLDataTypeInt atIndex:constants[i].index];
++            }
++        }
++        NSError*        err = nil;
++        id<MTLFunction> fn  = [(__bridge id<MTLLibrary>)library newFunctionWithName:@(name)
++                                                                   constantValues:fc
++                                                                            error:&err];
++        throwOnError(err, "Failed to specialize Metal kernel");
++        id<MTLComputePipelineState> pso = [device() newComputePipelineStateWithFunction:fn error:&err];
++        throwOnError(err, "Failed to create Metal pipeline");
++        if (int(pso.threadExecutionWidth) != requiredSimdWidth
++            || int(pso.maxTotalThreadsPerThreadgroup) < threadsPerGroup)
++        {
++            GMX_THROW(InternalError(std::string("Metal kernel ") + name + " needs " + std::to_string(requiredSimdWidth)
++                                    + "-wide SIMD-groups and " + std::to_string(threadsPerGroup)
++                                    + "-thread threadgroups"));
++        }
++        return (__bridge_retained void*)pso;
++    }
++}
++
++void releaseObject(void* object)
++{
++    if (object)
++    {
++        id obj = (__bridge_transfer id)object;
++        (void)obj;
++    }
++}
++
++void dispatch(Stream*          stream,
++              void*            pipeline,
++              const KernelArg* args,
++              int              numArgs,
++              size_t           numGroups,
++              size_t           threadsPerGroup,
++              void**           timingEvent)
++{
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer>         cb  = beginCommandBuffer(stream);
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pipeline];
++        for (int i = 0; i < numArgs; i++)
++        {
++            if (args[i].buffer)
++            {
++                [enc setBuffer:(__bridge id<MTLBuffer>)args[i].buffer offset:0 atIndex:i];
++            }
++            else
++            {
++                GMX_ASSERT(args[i].bytes && args[i].size <= 4096, "Inline kernel arguments are limited to 4 KiB");
++                [enc setBytes:args[i].bytes length:args[i].size atIndex:i];
++            }
++        }
++        [enc dispatchThreadgroups:MTLSizeMake(numGroups, 1, 1)
++            threadsPerThreadgroup:MTLSizeMake(threadsPerGroup, 1, 1)];
++        [enc endEncoding];
++        commitCommandBuffer(stream, cb, timingEvent);
++    }
++}
++
++double timingEventMilliseconds(void* timingEvent)
++{
++    if (!timingEvent)
++    {
++        return 0.0;
++    }
++    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)timingEvent;
++    [cb waitUntilCompleted];
++    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
++}
++
++void releaseTimingEvent(void* timingEvent)
++{
++    if (timingEvent)
++    {
++        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)timingEvent;
++        (void)cb;
++    }
++}
++
++} // namespace metal
++} // namespace gmx
+diff --git a/src/gromacs/gpu_utils/metalutils.h b/src/gromacs/gpu_utils/metalutils.h
+new file mode 100644
+index 0000000..81388f3
+--- /dev/null
++++ b/src/gromacs/gpu_utils/metalutils.h
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \libinternal \file
++ *  \brief Metal utility functions mirroring those of the other GPU backends.
++ *
++ *  \inlibraryapi
++ *  \ingroup module_gpu_utils
++ */
++#ifndef GMX_GPU_UTILS_METALUTILS_H
++#define GMX_GPU_UTILS_METALUTILS_H
++
++#include "gromacs/gpu_utils/device_stream.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++
++/*! \brief Returns whether all tasks submitted to \p deviceStream have completed. */
++static inline bool haveStreamTasksCompleted(const DeviceStream& deviceStream)
++{
++    return gmx::metal::isStreamIdle(deviceStream.stream());
++}
++
++#endif
+diff --git a/src/gromacs/hardware/CMakeLists.txt b/src/gromacs/hardware/CMakeLists.txt
+index c2f22d8..88a6293 100644
+--- a/src/gromacs/hardware/CMakeLists.txt
++++ b/src/gromacs/hardware/CMakeLists.txt
+@@ -67,6 +67,10 @@ elseif(GMX_GPU_HIP)
+         device_management_shared_amd.cpp
+         detecthardware.cpp
+         )
++elseif(GMX_GPU_METAL)
++    gmx_add_libgromacs_sources(
++        device_management_metal.cpp
++        )
+ elseif(GMX_GPU_SYCL)
+     gmx_add_libgromacs_sources(
+         device_management_sycl.cpp
+diff --git a/src/gromacs/hardware/device_information.h b/src/gromacs/hardware/device_information.h
+index f42935c..7b1b820 100644
+--- a/src/gromacs/hardware/device_information.h
++++ b/src/gromacs/hardware/device_information.h
+@@ -47,6 +47,7 @@
+ #include "config.h"
+ 
+ #include <cstddef>
++#include <cstdint>
+ 
+ #include <array>
+ #include <optional>
+@@ -190,6 +191,13 @@ struct DeviceInformation
+     int            adress_bits;         //!< Number of address bits the device is capable of.
+     size_t         maxWorkItemSizes[3]; //!< Workgroup size limits (CL_DEVICE_MAX_WORK_ITEM_SIZES).
+     size_t maxWorkGroupSize; //!< Workgroup total size limit (CL_DEVICE_MAX_WORK_GROUP_SIZE).
++#elif GMX_GPU_METAL
++    char     device_name[256];         //!< Device name.
++    uint64_t registryId;               //!< IORegistry ID of the device.
++    uint64_t recommendedMaxWorkingSet; //!< Recommended maximum working-set size in bytes.
++    int      maxThreadsPerThreadgroup; //!< Threadgroup size limit.
++    bool     supportsApple7;           //!< Apple7 family or newer (needed for float atomics).
++    int      compute_units;            //!< Number of GPU cores.
+ #elif GMX_GPU_SYCL
+     sycl::device syclDevice;
+     //! CUDA CC major for NVIDIA devices, generation code for AMD (gfx90a -> 9), architecture code for Intel (Gen9 -> 9, Xe -> 12)
+diff --git a/src/gromacs/hardware/device_management_metal.cpp b/src/gromacs/hardware/device_management_metal.cpp
+new file mode 100644
+index 0000000..342b12a
+--- /dev/null
++++ b/src/gromacs/hardware/device_management_metal.cpp
+@@ -0,0 +1,96 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Defines the Metal implementations of the device management.
++ *
++ *  macOS exposes one Metal device per machine on Apple silicon, the system
++ *  default device; that is the only device reported.
++ *
++ *  \ingroup module_hardware
++ */
++#include "gmxpre.h"
++
++#include <cstring>
++
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/hardware/device_management.h"
++#include "gromacs/utility/gmxassert.h"
++#include "gromacs/utility/stringutil.h"
++
++#include "device_information.h"
++
++void warnWhenDeviceNotTargeted(const gmx::MDLogger& /* mdlog */, const DeviceInformation& /* deviceInfo */)
++{
++}
++
++bool isDeviceDetectionFunctional(std::string* errorMessage)
++{
++    if (!gmx::metal::describeDefaultDevice().found)
++    {
++        if (errorMessage != nullptr)
++        {
++            errorMessage->assign("No Metal device found");
++        }
++        return false;
++    }
++    return true;
++}
++
++std::vector<std::unique_ptr<DeviceInformation>> findDevices()
++{
++    std::vector<std::unique_ptr<DeviceInformation>> deviceInfoList;
++    const gmx::metal::DeviceDescription             desc = gmx::metal::describeDefaultDevice();
++    if (!desc.found)
++    {
++        return deviceInfoList;
++    }
++    auto info          = std::make_unique<DeviceInformation>();
++    info->id           = 0;
++    info->deviceVendor = DeviceVendor::Apple;
++    std::strncpy(info->device_name, desc.name.c_str(), sizeof(info->device_name) - 1);
++    info->device_name[sizeof(info->device_name) - 1] = '\0';
++    info->registryId                                  = desc.registryId;
++    info->recommendedMaxWorkingSet                    = desc.recommendedMaxWorkingSet;
++    info->maxThreadsPerThreadgroup                    = desc.maxThreadsPerThreadgroup;
++    info->supportsApple7                              = desc.supportsApple7;
++    info->compute_units = desc.gpuCoreCount > 0 ? desc.gpuCoreCount : 8;
++    info->supportedSubGroupSizes.push_back(32);
++    info->gpuAwareMpiStatus = gmx::GpuAwareMpiStatus::NotSupported;
++    // The kernels need SIMD-group functions and float atomics (Apple7/Metal 3 or newer).
++    info->status = (desc.supportsApple7 && desc.maxThreadsPerThreadgroup >= 64)
++                           ? DeviceStatus::Compatible
++                           : DeviceStatus::Incompatible;
++    deviceInfoList.push_back(std::move(info));
++    return deviceInfoList;
++}
++
++void setActiveDevice(const DeviceInformation& /* deviceInfo */) {}
++
++void releaseDevice() {}
++
++std::string getDeviceInformationString(const DeviceInformation& deviceInfo)
++{
++    bool gpuExists = (deviceInfo.status != DeviceStatus::Nonexistent
++                      && deviceInfo.status != DeviceStatus::NonFunctional);
++    if (!gpuExists)
++    {
++        return gmx::formatString(
++                "#%d: %s, status: %s", deviceInfo.id, "N/A", c_deviceStateString[deviceInfo.status]);
++    }
++    return gmx::formatString("#%d: name: %s, vendor: Apple, API: Metal, GPU cores: %d, status: %s",
++                             deviceInfo.id,
++                             deviceInfo.device_name,
++                             deviceInfo.compute_units,
++                             c_deviceStateString[deviceInfo.status]);
++}
++
++void doubleCheckGpuAwareMpiWillWork(const DeviceInformation& /* deviceInfo */) {}
++
++int maximumGridSize(const DeviceInformation& /* deviceInfo */)
++{
++    // Metal grids are limited by 32-bit threadgroup counts per dimension.
++    return 1 << 30;
++}
+diff --git a/src/gromacs/taskassignment/decidegpuusage.cpp b/src/gromacs/taskassignment/decidegpuusage.cpp
+index e439e16..fe1aae0 100644
+--- a/src/gromacs/taskassignment/decidegpuusage.cpp
++++ b/src/gromacs/taskassignment/decidegpuusage.cpp
+@@ -114,6 +114,9 @@ const char* const g_specifyEverythingFormatString =
+         "ROCR_VISIBLE_DEVICES"
+ #    elif GMX_GPU_SYCL && GMX_SYCL_ACPP && GMX_ACPP_HAVE_CUDA_TARGET
+         "CUDA_VISIBLE_DEVIES"
++#    elif GMX_GPU_METAL
++        // There is only one Metal device on Apple silicon; no visibility variable exists.
++        "(no device-visibility variable on macOS)"
+ #    elif GMX_ACPP_HAVE_GENERIC_TARGET
+         // https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/env_variables.md
+         // In case of generic target multiple backends might be active.

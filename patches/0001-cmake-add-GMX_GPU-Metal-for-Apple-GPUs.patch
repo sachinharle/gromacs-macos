@@ -1,0 +1,149 @@
+From e67d58208ff932d2bff884417e51b89fe6519e90 Mon Sep 17 00:00:00 2001
+From: sachinmitwpu <sachinharle@mitwpu.edu.in>
+Date: Tue, 22 Dec 2026 09:23:08 +0530
+Subject: [PATCH 1/4] cmake: add GMX_GPU=Metal for Apple GPUs
+
+Adds Metal to the GMX_GPU choices, a GMX_GPU_METAL config define and
+cmake/gmxManageMetal.cmake, which enables Objective-C++, links the Metal,
+Foundation and IOKit frameworks and provides gmx_metal_embed_source() to
+embed Metal kernel sources in libgromacs (they are compiled at run time).
+Metal requires mixed precision, cluster size 8 and no GPU FFT library.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt             | 10 +++++---
+ cmake/gmxManageMetal.cmake | 48 ++++++++++++++++++++++++++++++++++++++
+ src/config.h.cmakein       |  3 +++
+ src/gromacs/CMakeLists.txt |  7 ++++++
+ 4 files changed, 65 insertions(+), 3 deletions(-)
+ create mode 100644 cmake/gmxManageMetal.cmake
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5ae1723..f0d5603 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -242,7 +242,7 @@ gmx_option_multichoice(
+     GMX_GPU
+     "Framework for GPU acceleration"
+     OFF
+-    OFF CUDA OpenCL SYCL HIP)
++    OFF CUDA OpenCL SYCL HIP Metal)
+ if(GMX_GPU STREQUAL SYCL)
+     gmx_option_multichoice(
+         GMX_SYCL
+@@ -331,6 +331,8 @@ if (GMX_GPU)
+         else()
+             set(GMX_GPU_FFT_LIBRARY_DEFAULT "clFFT")
+         endif()
++    elseif(GMX_GPU STREQUAL METAL)
++        set(GMX_GPU_FFT_LIBRARY_DEFAULT "none")
+     elseif(GMX_GPU STREQUAL SYCL)
+         if(GMX_SYCL STREQUAL ACPP)
+             set(GMX_GPU_FFT_LIBRARY_DEFAULT "VkFFT")
+@@ -713,6 +715,8 @@ if(GMX_GPU)
+         include(gmxManageOpenCL)
+     elseif(${_gmx_gpu_uppercase} STREQUAL "SYCL")
+         include(gmxManageSycl)
++    elseif(${_gmx_gpu_uppercase} STREQUAL "METAL")
++        include(gmxManageMetal)
+     endif()
+     if(NOT GMX_OPENMP)
+         message(WARNING "To use GPU acceleration efficiently, mdrun requires OpenMP multi-threading, which is currently not enabled.")
+@@ -727,9 +731,9 @@ if(GMX_GPU)
+         endif()
+     endif()
+     # Only OpenCL and SYCL support changing the default cluster size
+-    if (${_gmx_gpu_uppercase} STREQUAL "CUDA" OR ${_gmx_gpu_uppercase} STREQUAL "HIP")
++    if (${_gmx_gpu_uppercase} STREQUAL "CUDA" OR ${_gmx_gpu_uppercase} STREQUAL "HIP" OR ${_gmx_gpu_uppercase} STREQUAL "METAL")
+         if (GMX_GPU_NB_CLUSTER_SIZE AND NOT "${GMX_GPU_NB_CLUSTER_SIZE}" EQUAL 8)
+-            message(FATAL_ERROR "Changing GMX_GPU_NB_CLUSTER_SIZE is not supported in CUDA (the default GMX_GPU_NB_CLUSTER_SIZE=8 is used)")
++            message(FATAL_ERROR "Changing GMX_GPU_NB_CLUSTER_SIZE is not supported with CUDA, HIP or Metal (the default GMX_GPU_NB_CLUSTER_SIZE=8 is used)")
+         endif()
+         set(GMX_GPU_NB_CLUSTER_SIZE 8 CACHE STRING "Cluster size used by the nonbonded kernel.")
+     else()
+diff --git a/cmake/gmxManageMetal.cmake b/cmake/gmxManageMetal.cmake
+new file mode 100644
+index 0000000..c1bfb52
+--- /dev/null
++++ b/cmake/gmxManageMetal.cmake
+@@ -0,0 +1,48 @@
++#
++# This file is part of the GROMACS molecular simulation package.
++#
++# SPDX-License-Identifier: LGPL-2.1-or-later
++#
++# Metal GPU backend for Apple GPUs (gromacs-macos project).
++# Host code is Objective-C++ (.mm); kernels are Metal Shading Language sources
++# that are embedded into libgromacs and compiled at runtime by the Metal driver.
++
++if(NOT APPLE)
++    message(FATAL_ERROR "GMX_GPU=Metal is only supported on macOS")
++endif()
++if(GMX_DOUBLE)
++    message(FATAL_ERROR "Metal acceleration is not available in double precision (Apple GPUs have no FP64)")
++endif()
++if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
++    message(FATAL_ERROR "The Metal backend is only supported on 64-bit platforms.")
++endif()
++string(TOUPPER "${GMX_GPU_FFT_LIBRARY}" _gmx_metal_fft)
++if(_gmx_metal_fft AND NOT _gmx_metal_fft STREQUAL "NONE")
++    message(FATAL_ERROR "The Metal build does not support a GPU FFT library yet; use -DGMX_GPU_FFT_LIBRARY=none")
++endif()
++
++enable_language(OBJCXX)
++set(CMAKE_OBJCXX_STANDARD ${CMAKE_CXX_STANDARD})
++set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
++
++find_library(GMX_METAL_FRAMEWORK Metal REQUIRED)
++find_library(GMX_FOUNDATION_FRAMEWORK Foundation REQUIRED)
++find_library(GMX_IOKIT_FRAMEWORK IOKit REQUIRED)
++mark_as_advanced(GMX_METAL_FRAMEWORK GMX_FOUNDATION_FRAMEWORK GMX_IOKIT_FRAMEWORK)
++set(GMX_METAL_LIBRARIES ${GMX_METAL_FRAMEWORK} ${GMX_FOUNDATION_FRAMEWORK} ${GMX_IOKIT_FRAMEWORK})
++
++set(GMX_GPU_METAL ON)
++
++foreach(_dim X Y Z)
++    if (GMX_GPU_NB_NUM_CLUSTER_PER_CELL_${_dim} AND NOT "${GMX_GPU_NB_NUM_CLUSTER_PER_CELL_${_dim}}" EQUAL 2)
++        message(FATAL_ERROR "Changing GMX_GPU_NB_NUM_CLUSTER_PER_CELL_${_dim} is not supported with Metal")
++    endif()
++endforeach()
++
++# Embed a Metal source file as a C++ raw string in a generated header.
++function(gmx_metal_embed_source source header symbol)
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${source})
++    file(READ ${source} _text)
++    file(WRITE ${header}
++        "// Generated from ${source}; do not edit.\n#pragma once\nstatic const char* ${symbol} = R\"GMXMTL(${_text})GMXMTL\";\n")
++endfunction()
+diff --git a/src/config.h.cmakein b/src/config.h.cmakein
+index 5f46046..c362c8e 100644
+--- a/src/config.h.cmakein
++++ b/src/config.h.cmakein
+@@ -265,6 +265,9 @@
+ /* Define if OpenCL GPU acceleration is compiled */
+ #cmakedefine01 GMX_GPU_OPENCL
+ 
++/* Define if Metal GPU acceleration is compiled (Apple GPUs) */
++#cmakedefine01 GMX_GPU_METAL
++
+ /* Define if SYCL GPU acceleration is compiled */
+ #cmakedefine01 GMX_GPU_SYCL
+ 
+diff --git a/src/gromacs/CMakeLists.txt b/src/gromacs/CMakeLists.txt
+index 4d29c96..3006d0e 100644
+--- a/src/gromacs/CMakeLists.txt
++++ b/src/gromacs/CMakeLists.txt
+@@ -234,6 +234,13 @@ endif()
+ if(GMX_GPU_FFT_VKFFT)
+     target_link_libraries(libgromacs PRIVATE VkFFT)
+ endif()
++
++if(GMX_GPU_METAL)
++    target_link_libraries(libgromacs PRIVATE ${GMX_METAL_LIBRARIES})
++    target_compile_options(libgromacs PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
++    # Generated headers with the embedded Metal kernel sources
++    target_include_directories(libgromacs PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/metal_generated)
++endif()
+ if(GMX_GPU_FFT_ROCFFT)
+     target_link_libraries(libgromacs PRIVATE roc::rocfft)
+ endif()
