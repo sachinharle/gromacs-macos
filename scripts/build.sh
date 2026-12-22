@@ -3,7 +3,8 @@
 #
 #   scripts/build.sh [--prefix DIR] [--jobs N] [--double] [--mpi] [--metal] [--opencl] [--tests]
 #
-# --metal builds the gromacs-macos Metal GPU backend (short-range non-bonded on the GPU).
+# --metal builds the gromacs-macos Metal GPU backend (non-bonded, PME, update and bonded on the GPU).
+# --tests also builds the unit tests and runs the quick ones (GTest, not Slow or Integration).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
