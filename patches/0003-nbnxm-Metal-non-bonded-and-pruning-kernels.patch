@@ -1,7 +1,7 @@
-From 2f6898f75c01b69da013885d96f1a883177bb3b9 Mon Sep 17 00:00:00 2001
+From f3b98ee5d2eff5a6a819e81c660b0e8feb2fd14f Mon Sep 17 00:00:00 2001
 From: sachinmitwpu <sachinharle@mitwpu.edu.in>
-Date: Tue, 22 Dec 2026 09:23:08 +0530
-Subject: [PATCH 3/4] nbnxm: Metal non-bonded and pruning kernels
+Date: Tue, 22 Dec 2026 12:39:47 +0530
+Subject: [PATCH 3/6] nbnxm: Metal non-bonded and pruning kernels
 
 Port of the OpenCL NBNXM kernels to the Metal Shading Language, with
 flavours selected by function constants: plain cut-off, reaction-field and

@@ -6,8 +6,8 @@ backend** being developed against upstream GROMACS.
 | Part | What it is | State |
 |---|---|---|
 | **Build kit** (`scripts/`, `cmake/`) | Builds upstream GROMACS for Apple Silicon: ARM NEON SIMD kernels, OpenMP through Homebrew's libomp, FFTW, Accelerate, thread-MPI or Open MPI | works |
-| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 2: `mdrun -nb gpu` runs short-range non-bonded on the GPU, 2.8× faster than CPU-only at 97k atoms; PME, bonded and update still on the CPU |
-| **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | 4 patches (the Metal backend) |
+| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 3: `mdrun -nb gpu -pme gpu` runs short-range non-bonded and all of PME on the GPU, 3.4× faster than CPU-only at 97k atoms; bonded and update still on the CPU |
+| **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | 6 patches (the Metal backend) |
 
 ## Quick start (CPU build)
 
@@ -42,14 +42,16 @@ Inside GROMACS:
 ```bash
 scripts/bootstrap.sh          # applies patches/ onto gromacs/
 scripts/build.sh --metal      # GMX_GPU=Metal, installs to ./install-metal
-install-metal/bin/gmx mdrun -s topol.tpr -nb gpu
-scripts/validate-metal.sh     # every kernel flavour vs the CPU kernels
+install-metal/bin/gmx mdrun -s topol.tpr -nb gpu -pme gpu
+scripts/validate-metal.sh     # every GPU kernel flavour vs the CPU
 ```
 
 The validation script compares each non-bonded flavour inside `mdrun`:
 Ewald, RF, cut-off, twin cut-off, force switch, potential switch, LJ-PME,
 and the LB combination rule. Energies agree with the CPU kernels to 1e-5
-and pressure to 0.2 bar.
+and pressure to 0.2 bar. It then runs PME on the GPU for each PME flavour
+and compares the reciprocal-space energy, the pressure and every atom's
+force (about 2e-6 RMS relative difference) with CPU PME.
 
 The standalone kernel library and its tests:
 
@@ -63,11 +65,10 @@ ctest --test-dir build/metal -V
 for every flavour, and compares forces, energies and the virial with a
 double-precision reference. On an M4 Pro the relative RMS force error is
 about 1e-6. `build/metal/bench_nbnxm 32000` times them: about 1 ms per force
-evaluation for 96,000 atoms with Ewald real-space electrostatics (the
-reciprocal-space PME part comes in phase 3).
+evaluation for 96,000 atoms with Ewald real-space electrostatics.
 
-The roadmap (PME with VkFFT's Metal backend, then GPU update and
-constraints) is in
+The design, the validation results and the roadmap (next: GPU update,
+constraints and bonded interactions) are in
 [docs/metal-backend.md](docs/metal-backend.md).
 
 ## Working on the fork

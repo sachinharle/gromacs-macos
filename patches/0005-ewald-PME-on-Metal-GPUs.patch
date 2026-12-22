@@ -1,0 +1,1172 @@
+From 1cd9e09f39db6a7c1b024e9d33f4ccaeeb3b26dd Mon Sep 17 00:00:00 2001
+From: sachinmitwpu <sachinharle@mitwpu.edu.in>
+Date: Tue, 22 Dec 2026 12:39:47 +0530
+Subject: [PATCH 5/6] ewald: PME on Metal GPUs
+
+Port of the OpenCL PME kernels to the Metal Shading Language: spline
+computation and charge spreading, the reciprocal-space solve with energy and
+virial, and force gathering, specialized with function constants. The host
+side is the shared PME GPU code, as with OpenCL; kernel parameters are passed
+as inline bytes whose layout is checked at kernel compile time against the
+host struct. Like OpenCL, one atom uses 16 threads (no ThreadsPerAtom::Order)
+and there is no PME decomposition or PME-PP GPU communication. Bonded and
+update stay on the CPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/ewald/CMakeLists.txt              |  22 +
+ src/gromacs/ewald/pme_gpu_internal.cpp        |   6 +
+ src/gromacs/ewald/pme_gpu_metal_stubs.cpp     |  67 ++
+ src/gromacs/ewald/pme_gpu_program_impl.h      |   3 +
+ .../ewald/pme_gpu_program_impl_metal.cpp      | 255 +++++++
+ src/gromacs/ewald/pme_gpu_types_host_impl.h   |   2 +
+ src/gromacs/ewald/pme_metal_kernels.metal     | 650 ++++++++++++++++++
+ src/gromacs/gpu_utils/capabilities.h          |  16 +-
+ .../listed_forces/listed_forces_gpu_impl.cpp  |   4 +-
+ 9 files changed, 1015 insertions(+), 10 deletions(-)
+ create mode 100644 src/gromacs/ewald/pme_gpu_metal_stubs.cpp
+ create mode 100644 src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+ create mode 100644 src/gromacs/ewald/pme_metal_kernels.metal
+
+diff --git a/src/gromacs/ewald/CMakeLists.txt b/src/gromacs/ewald/CMakeLists.txt
+index 0544da7..561fb12 100644
+--- a/src/gromacs/ewald/CMakeLists.txt
++++ b/src/gromacs/ewald/CMakeLists.txt
+@@ -106,6 +106,28 @@ elseif (GMX_GPU_OPENCL)
+         pme_coordinate_receiver_gpu_impl.cpp
+         pme_pp_comm_gpu_impl.cpp
+ )
++elseif (GMX_GPU_METAL)
++    gmx_add_libgromacs_sources(
++        # Metal-specific sources
++        pme_gpu_program_impl_metal.cpp
++        pme_gpu_metal_stubs.cpp
++        # GPU-specific sources
++        pme_gpu.cpp
++        pme_gpu_internal.cpp
++        pme_gpu_timings.cpp
++        # General implementation stubs
++        pme_force_sender_gpu_impl.cpp
++        pme_coordinate_receiver_gpu_impl.cpp
++        pme_pp_comm_gpu_impl.cpp
++        )
++    # The kernels are compiled at run time from source embedded in libgromacs;
++    # pme_gpu_types.h gives them the host layout of the kernel parameters.
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/pme_gpu_types.h
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/pme_gpu_types_source.h
++                           c_pmeGpuTypesSource)
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/pme_metal_kernels.metal
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/pme_metal_kernels_source.h
++                           c_pmeMetalKernelSource)
+ elseif (GMX_GPU_HIP)
+     gmx_add_libgromacs_sources(
+         # HIP-specific sources
+diff --git a/src/gromacs/ewald/pme_gpu_internal.cpp b/src/gromacs/ewald/pme_gpu_internal.cpp
+index 148357d..ac91934 100644
+--- a/src/gromacs/ewald/pme_gpu_internal.cpp
++++ b/src/gromacs/ewald/pme_gpu_internal.cpp
+@@ -64,6 +64,8 @@
+ #include "gromacs/gpu_utils/hostallocator.h"
+ #if GMX_GPU_SYCL
+ #    include "gromacs/gpu_utils/syclutils.h"
++#elif GMX_GPU_METAL
++#    include "gromacs/gpu_utils/metalutils.h"
+ #endif
+ #include "gromacs/ewald/pme.h"
+ #include "gromacs/ewald/pme_coordinate_receiver_gpu.h"
+@@ -988,6 +990,10 @@ static gmx::FftBackend getFftBackend(const PmeGpu* pmeGpu)
+             return gmx::FftBackend::Sycl;
+         }
+     }
++    else if (GMX_GPU_METAL)
++    {
++        return gmx::FftBackend::Metal;
++    }
+     else
+     {
+         GMX_RELEASE_ASSERT(false, "Unknown GPU backend");
+diff --git a/src/gromacs/ewald/pme_gpu_metal_stubs.cpp b/src/gromacs/ewald/pme_gpu_metal_stubs.cpp
+new file mode 100644
+index 0000000..a0ddced
+--- /dev/null
++++ b/src/gromacs/ewald/pme_gpu_metal_stubs.cpp
+@@ -0,0 +1,67 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief Implements stubs of the PME GPU decomposition functions for Metal.
++ *
++ * \ingroup module_ewald
++ */
++#include "gmxpre.h"
++
++#include "gromacs/fft/parallel_3dfft.h"
++#include "gromacs/utility/basedefinitions.h"
++
++#include "pme_gpu_grid.h"
++#include "pme_gpu_types.h"
++#include "pme_gpu_types_host.h"
++#include "pme_gpu_types_host_impl.h"
++
++// [[noreturn]] attributes must be added in the common headers, so it's easier to silence the warning here
++CLANG_DIAGNOSTIC_IGNORE("-Wmissing-noreturn")
++
++void pmeGpuGridHaloExchange(const PmeGpu* /*pmeGpu*/, gmx_wallcycle* /*wcycle*/)
++{
++    GMX_THROW(gmx::NotImplementedError("PME decomposition is not implemented in Metal"));
++}
++
++void pmeGpuGridHaloExchangeReverse(const PmeGpu* /*pmeGpu*/, gmx_wallcycle* /*wcycle*/)
++{
++    GMX_THROW(gmx::NotImplementedError("PME decomposition is not implemented in Metal"));
++}
++
++template<bool forward>
++void convertPmeGridToFftGrid(const PmeGpu* /*pmeGpu*/,
++                             float* /*h_fftRealGrid*/,
++                             gmx_parallel_3dfft* /*fftSetup*/,
++                             const int /*gridIndex*/)
++{
++    GMX_THROW(gmx::NotImplementedError("PME decomposition is not implemented in Metal"));
++}
++
++template<bool forward>
++void convertPmeGridToFftGrid(const PmeGpu* /*pmeGpu*/, DeviceBuffer<float>* /*d_fftRealGrid*/, const int /*gridIndex*/)
++{
++    GMX_THROW(gmx::NotImplementedError("PME decomposition is not implemented in Metal"));
++}
++
++template void convertPmeGridToFftGrid<true>(const PmeGpu* /*pmeGpu*/,
++                                            float* /*h_fftRealGrid*/,
++                                            gmx_parallel_3dfft* /*fftSetup*/,
++                                            const int /*gridIndex*/);
++
++template void convertPmeGridToFftGrid<false>(const PmeGpu* /*pmeGpu*/,
++                                             float* /*h_fftRealGrid*/,
++                                             gmx_parallel_3dfft* /*fftSetup*/,
++                                             const int /*gridIndex*/);
++
++template void convertPmeGridToFftGrid<true>(const PmeGpu* /*pmeGpu*/,
++                                            DeviceBuffer<float>* /*d_fftRealGrid*/,
++                                            const int /*gridIndex*/);
++
++template void convertPmeGridToFftGrid<false>(const PmeGpu* /*pmeGpu*/,
++                                             DeviceBuffer<float>* /*d_fftRealGrid*/,
++                                             const int /*gridIndex*/);
++
++CLANG_DIAGNOSTIC_RESET
+diff --git a/src/gromacs/ewald/pme_gpu_program_impl.h b/src/gromacs/ewald/pme_gpu_program_impl.h
+index d1d1487..9af9eef 100644
+--- a/src/gromacs/ewald/pme_gpu_program_impl.h
++++ b/src/gromacs/ewald/pme_gpu_program_impl.h
+@@ -84,6 +84,9 @@ struct PmeGpuProgramImpl
+     using PmeKernelHandle = void (*)(const struct PmeGpuKernelParams);
+ #elif GMX_GPU_OPENCL
+     using PmeKernelHandle = cl_kernel;
++#elif GMX_GPU_METAL
++    //! A retained id<MTLComputePipelineState>
++    using PmeKernelHandle = void*;
+ #else
+     using PmeKernelHandle = ISyclKernelFunctor*;
+ #endif
+diff --git a/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp b/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+new file mode 100644
+index 0000000..1cb1c96
+--- /dev/null
++++ b/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+@@ -0,0 +1,255 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief
++ * Implements PmeGpuProgramImpl, which stores the PME GPU kernels, for Metal.
++ *
++ * The kernels are compiled at run time from Metal Shading Language source
++ * embedded in libgromacs: a prelude of constants, pme_gpu_types.h (so that
++ * the kernel parameter struct has the host layout, as in the OpenCL build)
++ * and pme_metal_kernels.metal. Each kernel variant is a pipeline
++ * specialized with function constants.
++ *
++ * \ingroup module_ewald
++ */
++#include "gmxpre.h"
++
++#include <cstddef>
++
++#include <algorithm>
++#include <iterator>
++#include <string>
++
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/hardware/device_information.h"
++#include "gromacs/utility/vectypes.h"
++#include "gromacs/utility/exceptions.h"
++#include "gromacs/utility/stringutil.h"
++
++#include "pme_gpu_constants.h"
++#include "pme_gpu_program_impl.h"
++#include "pme_gpu_types.h"
++#include "pme_grid.h"
++#include "pme_gpu_types_source.h"
++#include "pme_metal_kernels_source.h"
++
++namespace
++{
++
++//! Metal SIMD-group width; the kernels' warp-level layout assumes it.
++constexpr int c_metalSimdWidth = 32;
++
++//! Function-constant indices, as declared in pme_metal_kernels.metal.
++enum PmeFunctionConstant : int
++{
++    ComputeSplines         = 0,
++    SpreadCharges          = 1,
++    NumGrids               = 2,
++    GridOrderingXYZ        = 3,
++    ComputeEnergyAndVirial = 4,
++};
++
++//! Function-constant values of one kernel variant.
++struct PmeKernelVariant
++{
++    bool computeSplines         = false;
++    bool spreadCharges          = false;
++    int  numGrids               = 1;
++    bool gridOrderingXYZ        = false;
++    bool computeEnergyAndVirial = false;
++};
++
++void* makePmePipeline(void* library, const char* name, const PmeKernelVariant& v, int threadsPerGroup)
++{
++    const gmx::metal::FunctionConstant constants[] = {
++        { ComputeSplines, true, v.computeSplines ? 1 : 0 },
++        { SpreadCharges, true, v.spreadCharges ? 1 : 0 },
++        { NumGrids, false, v.numGrids },
++        { GridOrderingXYZ, true, v.gridOrderingXYZ ? 1 : 0 },
++        { ComputeEnergyAndVirial, true, v.computeEnergyAndVirial ? 1 : 0 },
++    };
++    return gmx::metal::makePipeline(library,
++                                    name,
++                                    constants,
++                                    static_cast<int>(std::size(constants)),
++                                    c_metalSimdWidth,
++                                    threadsPerGroup);
++}
++
++} // namespace
++
++PmeGpuProgramImpl::PmeGpuProgramImpl(const DeviceContext& deviceContext) :
++    deviceContext_(deviceContext)
++{
++    const DeviceInformation& deviceInfo = deviceContext.deviceInfo();
++    const size_t maxThreads             = static_cast<size_t>(deviceInfo.maxThreadsPerThreadgroup);
++
++    warpSize_             = c_metalSimdWidth;
++    spreadWorkGroupSize   = std::min(c_spreadMaxWarpsPerBlock * warpSize_, maxThreads);
++    solveMaxWorkGroupSize = std::min(c_solveMaxWarpsPerBlock * warpSize_, maxThreads);
++    gatherWorkGroupSize   = std::min(c_gatherMaxWarpsPerBlock * warpSize_, maxThreads);
++
++    compileKernels(deviceInfo);
++}
++
++PmeGpuProgramImpl::~PmeGpuProgramImpl()
++{
++    // The WriteSplines/ReadSplines handles alias the plain ones; release each pipeline once.
++    for (void* pipeline : { splineKernelSingle,
++                            spreadKernelSingle,
++                            splineAndSpreadKernelSingle,
++                            splineKernelDual,
++                            spreadKernelDual,
++                            splineAndSpreadKernelDual,
++                            gatherKernelSingle,
++                            gatherKernelDual,
++                            solveYZXKernelA,
++                            solveXYZKernelA,
++                            solveYZXEnergyKernelA,
++                            solveXYZEnergyKernelA,
++                            solveYZXKernelB,
++                            solveXYZKernelB,
++                            solveYZXEnergyKernelB,
++                            solveXYZEnergyKernelB })
++    {
++        gmx::metal::releaseObject(pipeline);
++    }
++}
++
++void PmeGpuProgramImpl::compileKernels(const DeviceInformation& deviceInfo)
++{
++    // Unsupported variants (Order threads per atom, NVSHMEM) are not compiled.
++    splineKernelThPerAtom4Single                     = nullptr;
++    spreadKernelThPerAtom4Single                     = nullptr;
++    splineAndSpreadKernelThPerAtom4Single            = nullptr;
++    splineAndSpreadKernelWriteSplinesThPerAtom4Single = nullptr;
++    splineKernelThPerAtom4Dual                       = nullptr;
++    spreadKernelThPerAtom4Dual                       = nullptr;
++    splineAndSpreadKernelThPerAtom4Dual              = nullptr;
++    splineAndSpreadKernelWriteSplinesThPerAtom4Dual  = nullptr;
++    gatherKernelThPerAtom4Single                     = nullptr;
++    gatherKernelReadSplinesThPerAtom4Single          = nullptr;
++    gatherKernelThPerAtom4Dual                       = nullptr;
++    gatherKernelReadSplinesThPerAtom4Dual            = nullptr;
++    nvshmemSignalKern                                = nullptr;
++
++    // The host layout of PmeGpuKernelParams is checked by static_asserts in the kernel source.
++    const std::string prelude = gmx::formatString(
++            "#include <metal_stdlib>\n"
++            "using namespace metal;\n"
++            "#define __OPENCL_C_VERSION__ 120 // device-side declarations in pme_gpu_types.h\n"
++            "#define char8 ulong // stands in for 8-byte DeviceBuffer handles (char8 is reserved in MSL)\n"
++            "#define DIM %d\n#define XX %d\n#define YY %d\n#define ZZ %d\n"
++            "#define warp_size %zu\n"
++            "#define pme_order %d\n"
++            "#define threadsPerAtom %d\n"
++            "#define c_pmeMaxUnitcellShift %ff\n"
++            "#define c_skipNeutralAtoms %s\n"
++            "#define c_virialAndEnergyCount %d\n"
++            "#define c_spreadWorkGroupSize %zu\n"
++            "#define c_solveMaxWorkGroupSize %zu\n"
++            "#define c_gatherWorkGroupSize %zu\n"
++            "#define c_hostKernelParamsSize %zu\n"
++            "#define c_hostGridParamsOffset %zu\n"
++            "#define c_hostAtomParamsOffset %zu\n"
++            "#define c_hostDynamicParamsOffset %zu\n"
++            "#define c_hostUsePipelineOffset %zu\n",
++            DIM,
++            XX,
++            YY,
++            ZZ,
++            warpSize_,
++            c_pmeGpuOrder,
++            c_pmeGpuOrder * c_pmeGpuOrder,
++            static_cast<float>(c_pmeMaxUnitcellShift),
++            c_skipNeutralAtoms ? "true" : "false",
++            c_virialAndEnergyCount,
++            spreadWorkGroupSize,
++            solveMaxWorkGroupSize,
++            gatherWorkGroupSize,
++            sizeof(PmeGpuKernelParams),
++            offsetof(PmeGpuKernelParams, grid),
++            offsetof(PmeGpuKernelParams, atoms),
++            offsetof(PmeGpuKernelParams, current),
++            offsetof(PmeGpuKernelParams, usePipeline));
++    const std::string source = prelude + c_pmeGpuTypesSource + c_pmeMetalKernelSource;
++
++    void* library = nullptr;
++    try
++    {
++        library = gmx::metal::compileLibrary(source.c_str());
++    }
++    catch (gmx::GromacsException& e)
++    {
++        e.prependContext(gmx::formatString("Failed to compile PME kernels for GPU #%s\n", deviceInfo.device_name));
++        throw;
++    }
++
++    const int spreadThreads = static_cast<int>(spreadWorkGroupSize);
++    const int gatherThreads = static_cast<int>(gatherWorkGroupSize);
++    const int solveThreads  = static_cast<int>(solveMaxWorkGroupSize);
++
++    for (int numGrids : { 1, 2 })
++    {
++        PmeKernelVariant v;
++        v.numGrids = numGrids;
++
++        v.computeSplines = true;
++        v.spreadCharges  = true;
++        void* splineAndSpread = makePmePipeline(library, "pmeSplineAndSpreadKernel", v, spreadThreads);
++        v.spreadCharges       = false;
++        void* spline          = makePmePipeline(library, "pmeSplineAndSpreadKernel", v, spreadThreads);
++        v.computeSplines      = false;
++        v.spreadCharges       = true;
++        void* spread          = makePmePipeline(library, "pmeSplineAndSpreadKernel", v, spreadThreads);
++        void* gather          = makePmePipeline(library, "pmeGatherKernel", v, gatherThreads);
++
++        // As in OpenCL, the spline data is always written and read back.
++        if (numGrids == 1)
++        {
++            splineAndSpreadKernelSingle             = splineAndSpread;
++            splineAndSpreadKernelWriteSplinesSingle = splineAndSpread;
++            splineKernelSingle                      = spline;
++            spreadKernelSingle                      = spread;
++            gatherKernelSingle                      = gather;
++            gatherKernelReadSplinesSingle           = gather;
++        }
++        else
++        {
++            splineAndSpreadKernelDual             = splineAndSpread;
++            splineAndSpreadKernelWriteSplinesDual = splineAndSpread;
++            splineKernelDual                      = spline;
++            spreadKernelDual                      = spread;
++            gatherKernelDual                      = gather;
++            gatherKernelReadSplinesDual           = gather;
++        }
++    }
++
++    // The solve kernels for grids A and B are the same code; the grid is a kernel argument.
++    for (bool xyz : { false, true })
++    {
++        for (bool energy : { false, true })
++        {
++            PmeKernelVariant v;
++            v.gridOrderingXYZ        = xyz;
++            v.computeEnergyAndVirial = energy;
++            void* a                  = makePmePipeline(library, "pmeSolveKernel", v, solveThreads);
++            void* b                  = makePmePipeline(library, "pmeSolveKernel", v, solveThreads);
++            if (xyz)
++            {
++                (energy ? solveXYZEnergyKernelA : solveXYZKernelA) = a;
++                (energy ? solveXYZEnergyKernelB : solveXYZKernelB) = b;
++            }
++            else
++            {
++                (energy ? solveYZXEnergyKernelA : solveYZXKernelA) = a;
++                (energy ? solveYZXEnergyKernelB : solveYZXKernelB) = b;
++            }
++        }
++    }
++
++    gmx::metal::releaseObject(library);
++}
+diff --git a/src/gromacs/ewald/pme_gpu_types_host_impl.h b/src/gromacs/ewald/pme_gpu_types_host_impl.h
+index da4f134..ed85573 100644
+--- a/src/gromacs/ewald/pme_gpu_types_host_impl.h
++++ b/src/gromacs/ewald/pme_gpu_types_host_impl.h
+@@ -57,6 +57,8 @@
+ #    include "gromacs/gpu_utils/gpuregiontimer_ocl.h"
+ #elif GMX_GPU_HIP
+ #    include "gromacs/gpu_utils/gpuregiontimer_hip.h"
++#elif GMX_GPU_METAL
++#    include "gromacs/gpu_utils/gpuregiontimer_metal.h"
+ #elif GMX_GPU_SYCL
+ #    include "gromacs/gpu_utils/gpuregiontimer_sycl.h"
+ #endif
+diff --git a/src/gromacs/ewald/pme_metal_kernels.metal b/src/gromacs/ewald/pme_metal_kernels.metal
+new file mode 100644
+index 0000000..7e7dbbd
+--- /dev/null
++++ b/src/gromacs/ewald/pme_metal_kernels.metal
+@@ -0,0 +1,650 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++/*! \internal \file
++ *  \brief Metal Shading Language PME kernels: spline computation and charge
++ *  spreading, reciprocal-space solve, and force gathering.
++ *
++ *  Ported from the OpenCL kernels (pme_spread.clh, pme_solve.clh,
++ *  pme_gather.clh). The kernel source is assembled at run time by
++ *  pme_gpu_program_impl_metal.cpp as: a prelude of #defines with the work
++ *  sizes and constants, then pme_gpu_types.h (which declares the
++ *  PmeGpuKernelParams layout shared with the host, the same way the OpenCL
++ *  build does), then this file.
++ *
++ *  Variants are made with function constants rather than macros.
++ *
++ *  \ingroup module_ewald
++ */
++
++// Function constants select the kernel variant (see pme_gpu_program_impl_metal.cpp).
++constant bool c_computeSplines          [[function_constant(0)]];
++constant bool c_spreadCharges           [[function_constant(1)]];
++constant int  c_numGrids                [[function_constant(2)]];
++constant bool c_gridOrderingXYZ         [[function_constant(3)]];
++constant bool c_computeEnergyAndVirial  [[function_constant(4)]];
++
++// The parameter struct must have the host layout (see pme_gpu_program_impl_metal.cpp).
++static_assert(sizeof(struct PmeGpuKernelParams) == c_hostKernelParamsSize, "PmeGpuKernelParams size differs from the host");
++static_assert(__builtin_offsetof(struct PmeGpuKernelParams, grid) == c_hostGridParamsOffset, "PmeGpuKernelParams layout differs from the host");
++static_assert(__builtin_offsetof(struct PmeGpuKernelParams, atoms) == c_hostAtomParamsOffset, "PmeGpuKernelParams layout differs from the host");
++static_assert(__builtin_offsetof(struct PmeGpuKernelParams, current) == c_hostDynamicParamsOffset, "PmeGpuKernelParams layout differs from the host");
++static_assert(__builtin_offsetof(struct PmeGpuKernelParams, usePipeline) == c_hostUsePipelineOffset, "PmeGpuKernelParams layout differs from the host");
++
++#define atomsPerWarp (warp_size / threadsPerAtom)
++
++typedef constant struct PmeGpuKernelParams& KernelParams;
++
++static inline int getSplineParamIndexBase(int warpIndex, int atomWarpIndex)
++{
++    return ((pme_order * warpIndex) * DIM) * atomsPerWarp + atomWarpIndex;
++}
++
++static inline int getSplineParamIndex(int paramIndexBase, int dimIndex, int splineIndex)
++{
++    return paramIndexBase + (splineIndex * DIM + dimIndex) * atomsPerWarp;
++}
++
++static inline bool pmeGpuCheckAtomCharge(float coefficient)
++{
++    return c_skipNeutralAtoms ? (coefficient != 0.0F) : true;
++}
++
++static inline void atomicAddGlobal(device float* address, float value)
++{
++    atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(address), value, memory_order_relaxed);
++}
++
++/* ---------------------------------------------------------------------------------------------- */
++/* Spline computation and charge spreading                                                       */
++/* ---------------------------------------------------------------------------------------------- */
++
++#define spreadAtomsPerBlock (c_spreadWorkGroupSize / threadsPerAtom)
++
++//! Copies per-atom data of this block from global to threadgroup memory.
++template<typename T>
++static inline void stageAtomData(threadgroup T*  sm_destination,
++                                 device const T* gm_source,
++                                 int             dataCountPerAtom,
++                                 int             atomsPerBlock,
++                                 int             blockIndex,
++                                 int             threadLocalIndex)
++{
++    const int globalIndex = blockIndex * atomsPerBlock * dataCountPerAtom + threadLocalIndex;
++    if (threadLocalIndex < atomsPerBlock * dataCountPerAtom)
++    {
++        sm_destination[threadLocalIndex] = gm_source[globalIndex];
++    }
++}
++
++static inline void calculateSplines(KernelParams kp,
++                                    int          atomIndexOffset,
++                                    int          threadLocalIndex,
++                                    threadgroup const float* sm_coordinates,
++                                    threadgroup const float* sm_coefficients,
++                                    threadgroup float*       sm_theta,
++                                    threadgroup int*         sm_gridlineIndices,
++                                    threadgroup float*       sm_fractCoords,
++                                    device float*            gm_theta,
++                                    device float*            gm_dtheta,
++                                    device int*              gm_gridlineIndices,
++                                    device const float*      gm_fractShiftsTable,
++                                    device const int*        gm_gridlineIndicesTable)
++{
++    const int warpIndex         = threadLocalIndex / warp_size;
++    const int threadWarpIndex   = threadLocalIndex % warp_size;
++    const int atomWarpIndex     = threadWarpIndex % atomsPerWarp;
++    const int atomIndexLocal    = warpIndex * atomsPerWarp + atomWarpIndex;
++    const int orderIndex        = threadWarpIndex / (atomsPerWarp * DIM);
++    const int dimIndex          = (threadWarpIndex - orderIndex * (atomsPerWarp * DIM)) / atomsPerWarp;
++    const int sharedMemoryIndex = atomIndexLocal * DIM + dimIndex;
++
++    // One thread per atom and dimension computes all spline orders.
++    if (dimIndex < DIM && orderIndex == 0)
++    {
++        const float x = sm_coordinates[atomIndexLocal * DIM + XX];
++        const float y = sm_coordinates[atomIndexLocal * DIM + YY];
++        const float z = sm_coordinates[atomIndexLocal * DIM + ZZ];
++
++        int   tableIndex = kp.grid.tablesOffsets[dimIndex];
++        float n          = kp.grid.realGridSizeFP[dimIndex];
++        float t          = 0.0F;
++        // Fractional coordinates; the reciprocal box is upper triangular.
++        switch (dimIndex)
++        {
++            case XX:
++                t = x * kp.current.recipBox[XX][XX] + y * kp.current.recipBox[XX][YY]
++                    + z * kp.current.recipBox[XX][ZZ];
++                break;
++            case YY: t = y * kp.current.recipBox[YY][YY] + z * kp.current.recipBox[YY][ZZ]; break;
++            default: t = z * kp.current.recipBox[ZZ][ZZ]; break;
++        }
++        t              = (t + c_pmeMaxUnitcellShift) * n;
++        const int tInt = static_cast<int>(t);
++        tableIndex += tInt;
++        const float fract                     = t - static_cast<float>(tInt) + gm_fractShiftsTable[tableIndex];
++        sm_fractCoords[sharedMemoryIndex]     = fract;
++        const int gridlineIndex               = gm_gridlineIndicesTable[tableIndex];
++        sm_gridlineIndices[sharedMemoryIndex] = gridlineIndex;
++        gm_gridlineIndices[atomIndexOffset * DIM + sharedMemoryIndex] = gridlineIndex;
++
++        const bool chargeCheck = pmeGpuCheckAtomCharge(sm_coefficients[atomIndexLocal]);
++        if (c_numGrids == 2 || chargeCheck)
++        {
++            const float dr = fract;
++            float       data[pme_order];
++            data[pme_order - 1] = 0.0F;
++            data[1]             = dr;
++            data[0]             = 1.0F - dr;
++            for (int k = 3; k < pme_order; k++)
++            {
++                const float div = 1.0F / (static_cast<float>(k) - 1.0F);
++                data[k - 1]     = div * dr * data[k - 2];
++                for (int l = 1; l < (k - 1); l++)
++                {
++                    data[k - l - 1] = div
++                                      * ((dr + static_cast<float>(l)) * data[k - l - 2]
++                                         + (static_cast<float>(k) - static_cast<float>(l) - dr) * data[k - l - 1]);
++                }
++                data[0] = div * (1.0F - dr) * data[0];
++            }
++
++            const int thetaIndexBase        = getSplineParamIndexBase(warpIndex, atomWarpIndex);
++            const int thetaGlobalOffsetBase = atomIndexOffset * DIM * pme_order;
++
++            // Differentiation
++            for (int o = 0; o < pme_order; o++)
++            {
++                const int   thetaIndex = getSplineParamIndex(thetaIndexBase, dimIndex, o);
++                const float dtheta     = ((o > 0) ? data[o - 1] : 0.0F) - data[o];
++                gm_dtheta[thetaGlobalOffsetBase + thetaIndex] = dtheta;
++            }
++
++            const float div     = 1.0F / (pme_order - 1.0F);
++            data[pme_order - 1] = div * dr * data[pme_order - 2];
++            for (int k = 1; k < (pme_order - 1); k++)
++            {
++                data[pme_order - k - 1] = div
++                                          * ((dr + static_cast<float>(k)) * data[pme_order - k - 2]
++                                             + (pme_order - k - dr) * data[pme_order - k - 1]);
++            }
++            data[0] = div * (1.0F - dr) * data[0];
++
++            for (int o = 0; o < pme_order; o++)
++            {
++                const int thetaIndex                          = getSplineParamIndex(thetaIndexBase, dimIndex, o);
++                sm_theta[thetaIndex]                          = data[o];
++                gm_theta[thetaGlobalOffsetBase + thetaIndex] = data[o];
++            }
++        }
++    }
++}
++
++static inline void spreadCharges(KernelParams kp,
++                                 uint3        lid,
++                                 threadgroup const float* sm_coefficients,
++                                 threadgroup const int*   sm_gridlineIndices,
++                                 threadgroup const float* sm_theta,
++                                 device float*            gm_grid)
++{
++    const int nx  = kp.grid.realGridSize[XX];
++    const int ny  = kp.grid.realGridSize[YY];
++    const int nz  = kp.grid.realGridSize[ZZ];
++    const int pny = kp.grid.realGridSizePadded[YY];
++    const int pnz = kp.grid.realGridSizePadded[ZZ];
++
++    const int atomIndexLocal = lid.z;
++    if (!pmeGpuCheckAtomCharge(sm_coefficients[atomIndexLocal]))
++    {
++        return;
++    }
++    const int ithy   = lid.y;
++    const int ithz   = lid.x;
++    const int ixBase = sm_gridlineIndices[atomIndexLocal * DIM + XX];
++    int       iy     = sm_gridlineIndices[atomIndexLocal * DIM + YY] + ithy;
++    if (iy >= ny)
++    {
++        iy -= ny;
++    }
++    int iz = sm_gridlineIndices[atomIndexLocal * DIM + ZZ] + ithz;
++    if (iz >= nz)
++    {
++        iz -= nz;
++    }
++    const int   atomWarpIndex   = atomIndexLocal % atomsPerWarp;
++    const int   warpIndex       = atomIndexLocal / atomsPerWarp;
++    const int   splineIndexBase = getSplineParamIndexBase(warpIndex, atomWarpIndex);
++    const float thetaZ          = sm_theta[getSplineParamIndex(splineIndexBase, ZZ, ithz)];
++    const float thetaY          = sm_theta[getSplineParamIndex(splineIndexBase, YY, ithy)];
++    const float constVal        = thetaZ * thetaY * sm_coefficients[atomIndexLocal];
++    const int   constOffset     = iy * pnz + iz;
++
++    for (int ithx = 0; ithx < pme_order; ithx++)
++    {
++        int ix = ixBase + ithx;
++        if (ix >= nx)
++        {
++            ix -= nx;
++        }
++        const float thetaX = sm_theta[getSplineParamIndex(splineIndexBase, XX, ithx)];
++        atomicAddGlobal(gm_grid + ix * pny * pnz + constOffset, thetaX * constVal);
++    }
++}
++
++/*! \brief Computes the B-spline parameters of each atom and/or spreads the
++ * charges on the grid(s). Threadgroup: (order, order, atomsPerBlock). */
++kernel void pmeSplineAndSpreadKernel(constant struct PmeGpuKernelParams& kp [[buffer(0)]],
++                                     device float*       gm_theta                [[buffer(1)]],
++                                     device float*       gm_dtheta               [[buffer(2)]],
++                                     device int*         gm_gridlineIndices      [[buffer(3)]],
++                                     device float*       gm_gridA                [[buffer(4)]],
++                                     device float*       gm_gridB                [[buffer(5)]],
++                                     device const float* gm_fractShiftsTable     [[buffer(6)]],
++                                     device const int*   gm_gridlineIndicesTable [[buffer(7)]],
++                                     device const float* gm_coefficientsA        [[buffer(8)]],
++                                     device const float* gm_coefficientsB        [[buffer(9)]],
++                                     device const float* gm_coordinates          [[buffer(10)]],
++                                     uint3 lid [[thread_position_in_threadgroup]],
++                                     uint3 tgid [[threadgroup_position_in_grid]])
++{
++    threadgroup int   sm_gridlineIndices[spreadAtomsPerBlock * DIM];
++    threadgroup float sm_coefficients[spreadAtomsPerBlock];
++    threadgroup float sm_theta[spreadAtomsPerBlock * DIM * pme_order];
++    threadgroup float sm_fractCoords[spreadAtomsPerBlock * DIM];
++    threadgroup float sm_coordinates[DIM * spreadAtomsPerBlock];
++
++    const int threadLocalIndex = (lid.z * pme_order + lid.y) * pme_order + lid.x;
++    const int blockIndex       = tgid.x;
++    const int atomIndexOffset  = blockIndex * spreadAtomsPerBlock;
++
++    stageAtomData(sm_coefficients, gm_coefficientsA, 1, spreadAtomsPerBlock, blockIndex, threadLocalIndex);
++    if (c_computeSplines)
++    {
++        stageAtomData(sm_coordinates, gm_coordinates, DIM, spreadAtomsPerBlock, blockIndex, threadLocalIndex);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        calculateSplines(kp,
++                         atomIndexOffset,
++                         threadLocalIndex,
++                         sm_coordinates,
++                         sm_coefficients,
++                         sm_theta,
++                         sm_gridlineIndices,
++                         sm_fractCoords,
++                         gm_theta,
++                         gm_dtheta,
++                         gm_gridlineIndices,
++                         gm_fractShiftsTable,
++                         gm_gridlineIndicesTable);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    else
++    {
++        stageAtomData(sm_theta, static_cast<device const float*>(gm_theta), DIM * pme_order, spreadAtomsPerBlock, blockIndex, threadLocalIndex);
++        stageAtomData(sm_gridlineIndices, static_cast<device const int*>(gm_gridlineIndices), DIM, spreadAtomsPerBlock, blockIndex, threadLocalIndex);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    if (c_spreadCharges)
++    {
++        spreadCharges(kp, lid, sm_coefficients, sm_gridlineIndices, sm_theta, gm_gridA);
++    }
++    if (c_numGrids == 2)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        stageAtomData(sm_coefficients, gm_coefficientsB, 1, spreadAtomsPerBlock, blockIndex, threadLocalIndex);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (c_spreadCharges)
++        {
++            spreadCharges(kp, lid, sm_coefficients, sm_gridlineIndices, sm_theta, gm_gridB);
++        }
++    }
++}
++
++/* ---------------------------------------------------------------------------------------------- */
++/* Solve                                                                                          */
++/* ---------------------------------------------------------------------------------------------- */
++
++#define solveMaxWarps (c_solveMaxWorkGroupSize / warp_size)
++
++/*! \brief Solves the reciprocal-space equation on the complex grid, in place,
++ * and optionally reduces energy and virial. Threadgroup: (blockSize, 1, 1);
++ * grid: (blocks per minor line, middle lines, major index). */
++kernel void pmeSolveKernel(constant struct PmeGpuKernelParams& kp [[buffer(0)]],
++                           device const float* gm_splineModuli    [[buffer(1)]],
++                           device float*       gm_virialAndEnergy [[buffer(2)]],
++                           device float2*      gm_grid            [[buffer(3)]],
++                           uint3 lid [[thread_position_in_threadgroup]],
++                           uint3 tgid [[threadgroup_position_in_grid]],
++                           uint3 tgSize [[threads_per_threadgroup]],
++                           uint  simdLane [[thread_index_in_simdgroup]],
++                           uint  simdIndex [[simdgroup_index_in_threadgroup]])
++{
++    const int majorDim  = c_gridOrderingXYZ ? XX : YY;
++    const int middleDim = c_gridOrderingXYZ ? YY : ZZ;
++    const int minorDim  = c_gridOrderingXYZ ? ZZ : XX;
++
++    device const float* gm_splineValueMajor  = gm_splineModuli + kp.grid.splineValuesOffset[majorDim];
++    device const float* gm_splineValueMiddle = gm_splineModuli + kp.grid.splineValuesOffset[middleDim];
++    device const float* gm_splineValueMinor  = gm_splineModuli + kp.grid.splineValuesOffset[minorDim];
++
++    const int localSizeMinor   = kp.grid.complexGridSizePadded[minorDim];
++    const int localSizeMiddle  = kp.grid.complexGridSizePadded[middleDim];
++    const int localCountMiddle = kp.grid.complexGridSize[middleDim];
++    const int localCountMinor  = kp.grid.complexGridSize[minorDim];
++    const int nMajor           = kp.grid.realGridSize[majorDim];
++    const int nMiddle          = kp.grid.realGridSize[middleDim];
++    const int nMinor           = kp.grid.realGridSize[minorDim];
++    const int maxkMajor        = (nMajor + 1) / 2;
++    const int maxkMiddle       = (nMiddle + 1) / 2;
++    const int maxkMinor        = (nMinor + 1) / 2;
++
++    const int threadLocalId     = lid.x;
++    const int gridLineSize      = localCountMinor;
++    const int gridLineIndex     = threadLocalId / gridLineSize;
++    const int gridLineCellIndex = threadLocalId - gridLineSize * gridLineIndex;
++    const int gridLinesPerBlock = max(static_cast<int>(tgSize.x) / gridLineSize, 1);
++
++    const int indexMinor  = tgid.x * tgSize.x + gridLineCellIndex;
++    const int indexMiddle = tgid.y * gridLinesPerBlock + gridLineIndex;
++    const int indexMajor  = tgid.z;
++
++    float energy = 0.0F;
++    float virxx  = 0.0F;
++    float virxy  = 0.0F;
++    float virxz  = 0.0F;
++    float viryy  = 0.0F;
++    float viryz  = 0.0F;
++    float virzz  = 0.0F;
++
++    if ((indexMiddle < localCountMiddle) && (indexMinor < localCountMinor) && (gridLineIndex < gridLinesPerBlock))
++    {
++        device float2* gm_gridCell = gm_grid + (indexMajor * localSizeMiddle + indexMiddle) * localSizeMinor + indexMinor;
++
++        const int   kMajor  = indexMajor;
++        const float mMajor  = static_cast<float>((kMajor < maxkMajor) ? kMajor : (kMajor - nMajor));
++        const int   kMiddle = indexMiddle;
++        float       mMiddle = static_cast<float>(kMiddle);
++        if (c_gridOrderingXYZ)
++        {
++            mMiddle = static_cast<float>((kMiddle < maxkMiddle) ? kMiddle : (kMiddle - nMiddle));
++        }
++        const int kMinor = indexMinor;
++        float     mMinor = static_cast<float>(kMinor);
++        if (!c_gridOrderingXYZ)
++        {
++            mMinor = static_cast<float>((kMinor < maxkMinor) ? kMinor : (kMinor - nMinor));
++        }
++        const bool notZeroPoint = (kMinor > 0) || (kMajor > 0) || (kMiddle > 0);
++
++        const float mX = c_gridOrderingXYZ ? mMajor : mMinor;
++        const float mY = c_gridOrderingXYZ ? mMiddle : mMajor;
++        const float mZ = c_gridOrderingXYZ ? mMinor : mMiddle;
++
++        // 0.5 correction factor for the first and last components of the half-complex dimension
++        float corner_fac = 1.0F;
++        if (c_gridOrderingXYZ)
++        {
++            if ((kMinor == 0) || (kMinor == maxkMinor))
++            {
++                corner_fac = 0.5F;
++            }
++        }
++        else
++        {
++            if ((kMiddle == 0) || (kMiddle == maxkMiddle))
++            {
++                corner_fac = 0.5F;
++            }
++        }
++
++        if (notZeroPoint)
++        {
++            const float mhxk = mX * kp.current.recipBox[XX][XX];
++            const float mhyk = mX * kp.current.recipBox[XX][YY] + mY * kp.current.recipBox[YY][YY];
++            const float mhzk = mX * kp.current.recipBox[XX][ZZ] + mY * kp.current.recipBox[YY][ZZ]
++                               + mZ * kp.current.recipBox[ZZ][ZZ];
++
++            const float m2k   = mhxk * mhxk + mhyk * mhyk + mhzk * mhzk;
++            const float denom = m2k * M_PI_F * kp.current.boxVolume * gm_splineValueMajor[kMajor]
++                                * gm_splineValueMiddle[kMiddle] * gm_splineValueMinor[kMinor];
++            const float tmp1   = precise::exp(-kp.grid.ewaldFactor * m2k);
++            const float etermk = kp.constants.elFactor * tmp1 / denom;
++
++            const float2 oldGridValue = *gm_gridCell;
++            const float2 gridValue    = oldGridValue * etermk;
++            *gm_gridCell              = gridValue;
++
++            if (c_computeEnergyAndVirial)
++            {
++                const float tmp1k = 2.0F * (gridValue.x * oldGridValue.x + gridValue.y * oldGridValue.y);
++                const float vfactor = (kp.grid.ewaldFactor + 1.0F / m2k) * 2.0F;
++                const float ets2    = corner_fac * tmp1k;
++                energy              = ets2;
++                const float ets2vf  = ets2 * vfactor;
++                virxx               = ets2vf * mhxk * mhxk - ets2;
++                virxy               = ets2vf * mhxk * mhyk;
++                virxz               = ets2vf * mhxk * mhzk;
++                viryy               = ets2vf * mhyk * mhyk - ets2;
++                viryz               = ets2vf * mhyk * mhzk;
++                virzz               = ets2vf * mhzk * mhzk - ets2;
++            }
++        }
++    }
++
++    if (c_computeEnergyAndVirial)
++    {
++        // Same component order as the other backends: xx, yy, zz, xy, xz, yz, energy.
++        threadgroup float sm_virialAndEnergy[c_virialAndEnergyCount][solveMaxWarps];
++        float             values[c_virialAndEnergyCount] = { virxx, viryy, virzz, virxy, virxz, viryz, energy };
++        for (int i = 0; i < c_virialAndEnergyCount; i++)
++        {
++            const float sum = simd_sum(values[i]);
++            if (simdLane == 0)
++            {
++                sm_virialAndEnergy[i][simdIndex] = sum;
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        const int numWarps = (tgSize.x + warp_size - 1) / warp_size;
++        if (threadLocalId < c_virialAndEnergyCount)
++        {
++            float sum = 0.0F;
++            for (int w = 0; w < numWarps; w++)
++            {
++                sum += sm_virialAndEnergy[threadLocalId][w];
++            }
++            atomicAddGlobal(gm_virialAndEnergy + threadLocalId, sum);
++        }
++    }
++}
++
++/* ---------------------------------------------------------------------------------------------- */
++/* Gather                                                                                         */
++/* ---------------------------------------------------------------------------------------------- */
++
++#define gatherAtomsPerBlock (c_gatherWorkGroupSize / threadsPerAtom)
++
++static inline float3 sumForceComponents(int ixBase,
++                                        int nx,
++                                        int pny,
++                                        int pnz,
++                                        int constOffset,
++                                        int splineIndexBase,
++                                        float2 tdy,
++                                        float2 tdz,
++                                        threadgroup const float2* sm_splineParams,
++                                        device const float*       gm_grid)
++{
++    float3 f = float3(0.0F);
++    for (int ithx = 0; ithx < pme_order; ithx++)
++    {
++        int ix = ixBase + ithx;
++        if (ix >= nx)
++        {
++            ix -= nx;
++        }
++        const float  gridValue = gm_grid[ix * pny * pnz + constOffset];
++        const float2 tdx       = sm_splineParams[getSplineParamIndex(splineIndexBase, XX, ithx)];
++        const float  fxy1      = tdz.x * gridValue;
++        const float  fz1       = tdz.y * gridValue;
++        f.x += tdx.y * tdy.x * fxy1;
++        f.y += tdx.x * tdy.y * fxy1;
++        f.z += tdx.x * tdy.x * fz1;
++    }
++    return f;
++}
++
++/*! \brief Sums the force of each atom over its threadsPerAtom lanes, which
++ * are consecutive and aligned within one SIMD-group, and stores it scaled by
++ * the grid size in sm_forces. */
++static inline void reduceAtomForces(float3 f, int atomIndexLocal, int splineIndex, constant float* realGridSizeFP,
++                                    threadgroup float* sm_forces)
++{
++    for (ushort offset = threadsPerAtom / 2; offset > 0; offset >>= 1)
++    {
++        f.x += simd_shuffle_xor(f.x, offset);
++        f.y += simd_shuffle_xor(f.y, offset);
++        f.z += simd_shuffle_xor(f.z, offset);
++    }
++    if (splineIndex == 0)
++    {
++        sm_forces[atomIndexLocal * DIM + XX] = f.x * realGridSizeFP[XX];
++        sm_forces[atomIndexLocal * DIM + YY] = f.y * realGridSizeFP[YY];
++        sm_forces[atomIndexLocal * DIM + ZZ] = f.z * realGridSizeFP[ZZ];
++    }
++}
++
++//! Converts the grid-space force of one atom to a Cartesian force, in place.
++static inline void calculateAndStoreGridForces(threadgroup float* sm_forces,
++                                               int                forceIndexLocal,
++                                               int                forceIndexGlobal,
++                                               KernelParams       kp,
++                                               float              scale,
++                                               device const float* gm_coefficients)
++{
++    const float3 atomForces = float3(sm_forces[forceIndexLocal * DIM + XX],
++                                     sm_forces[forceIndexLocal * DIM + YY],
++                                     sm_forces[forceIndexLocal * DIM + ZZ]);
++    const float  negCoefficient = -scale * gm_coefficients[forceIndexGlobal];
++    sm_forces[forceIndexLocal * DIM + XX] = negCoefficient * kp.current.recipBox[XX][XX] * atomForces.x;
++    sm_forces[forceIndexLocal * DIM + YY] =
++            negCoefficient * (kp.current.recipBox[XX][YY] * atomForces.x + kp.current.recipBox[YY][YY] * atomForces.y);
++    sm_forces[forceIndexLocal * DIM + ZZ] =
++            negCoefficient
++            * (kp.current.recipBox[XX][ZZ] * atomForces.x + kp.current.recipBox[YY][ZZ] * atomForces.y
++               + kp.current.recipBox[ZZ][ZZ] * atomForces.z);
++}
++
++/*! \brief Gathers the forces from the grid(s) using the stored splines.
++ * Threadgroup: (order, order, atomsPerBlock). */
++kernel void pmeGatherKernel(constant struct PmeGpuKernelParams& kp [[buffer(0)]],
++                            device const float* gm_coefficientsA   [[buffer(1)]],
++                            device const float* gm_coefficientsB   [[buffer(2)]],
++                            device const float* gm_gridA           [[buffer(3)]],
++                            device const float* gm_gridB           [[buffer(4)]],
++                            device const float* gm_theta           [[buffer(5)]],
++                            device const float* gm_dtheta          [[buffer(6)]],
++                            device const int*   gm_gridlineIndices [[buffer(7)]],
++                            device float*       gm_forces          [[buffer(8)]],
++                            uint3 lid [[thread_position_in_threadgroup]],
++                            uint3 tgid [[threadgroup_position_in_grid]])
++{
++    constexpr int gridlineIndicesSize = gatherAtomsPerBlock * DIM;
++    constexpr int splineParamsSize    = gatherAtomsPerBlock * DIM * pme_order;
++    constexpr int blockForcesSize     = gatherAtomsPerBlock * DIM;
++
++    threadgroup int    sm_gridlineIndices[gridlineIndicesSize];
++    threadgroup float2 sm_splineParams[splineParamsSize]; // theta in .x, dtheta in .y
++    threadgroup float  sm_forces[blockForcesSize];
++
++    const int blockIndex      = tgid.x;
++    const int atomIndexLocal  = lid.z;
++    const int atomIndexOffset = blockIndex * gatherAtomsPerBlock;
++    const int atomIndexGlobal = atomIndexOffset + atomIndexLocal;
++    const int threadLocalId   = (lid.z * pme_order + lid.y) * pme_order + lid.x;
++    const int splineIndex     = lid.y * pme_order + lid.x;
++
++    if (threadLocalId < gridlineIndicesSize)
++    {
++        sm_gridlineIndices[threadLocalId] = gm_gridlineIndices[blockIndex * gridlineIndicesSize + threadLocalId];
++    }
++    for (int i = threadLocalId; i < splineParamsSize; i += c_gatherWorkGroupSize)
++    {
++        const int globalIndex = blockIndex * splineParamsSize + i;
++        sm_splineParams[i]    = float2(gm_theta[globalIndex], gm_dtheta[globalIndex]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const int nx  = kp.grid.realGridSize[XX];
++    const int ny  = kp.grid.realGridSize[YY];
++    const int nz  = kp.grid.realGridSize[ZZ];
++    const int pny = kp.grid.realGridSizePadded[YY];
++    const int pnz = kp.grid.realGridSizePadded[ZZ];
++
++    const int ithy = lid.y;
++    const int ithz = lid.x;
++
++    const int    atomWarpIndex   = atomIndexLocal % atomsPerWarp;
++    const int    warpIndex       = atomIndexLocal / atomsPerWarp;
++    const int    splineIndexBase = getSplineParamIndexBase(warpIndex, atomWarpIndex);
++    const float2 tdy             = sm_splineParams[getSplineParamIndex(splineIndexBase, YY, ithy)];
++    const float2 tdz             = sm_splineParams[getSplineParamIndex(splineIndexBase, ZZ, ithz)];
++
++    const int ixBase = sm_gridlineIndices[atomIndexLocal * DIM + XX];
++    int       iy     = sm_gridlineIndices[atomIndexLocal * DIM + YY] + ithy;
++    if (iy >= ny)
++    {
++        iy -= ny;
++    }
++    int iz = sm_gridlineIndices[atomIndexLocal * DIM + ZZ] + ithz;
++    if (iz >= nz)
++    {
++        iz -= nz;
++    }
++    const int constOffset = iy * pnz + iz;
++
++    float3 f = float3(0.0F);
++    if (pmeGpuCheckAtomCharge(gm_coefficientsA[atomIndexGlobal]))
++    {
++        f = sumForceComponents(ixBase, nx, pny, pnz, constOffset, splineIndexBase, tdy, tdz, sm_splineParams, gm_gridA);
++    }
++    reduceAtomForces(f, atomIndexLocal, splineIndex, kp.grid.realGridSizeFP, sm_forces);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const float scale = kp.current.scale;
++    if (threadLocalId < gatherAtomsPerBlock)
++    {
++        calculateAndStoreGridForces(sm_forces, threadLocalId, atomIndexOffset + threadLocalId, kp, scale, gm_coefficientsA);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (threadLocalId < blockForcesSize)
++    {
++        gm_forces[blockIndex * blockForcesSize + threadLocalId] = sm_forces[threadLocalId];
++    }
++
++    if (c_numGrids == 2)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        f = float3(0.0F);
++        if (pmeGpuCheckAtomCharge(gm_coefficientsB[atomIndexGlobal]))
++        {
++            f = sumForceComponents(ixBase, nx, pny, pnz, constOffset, splineIndexBase, tdy, tdz, sm_splineParams, gm_gridB);
++        }
++        reduceAtomForces(f, atomIndexLocal, splineIndex, kp.grid.realGridSizeFP, sm_forces);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (threadLocalId < gatherAtomsPerBlock)
++        {
++            calculateAndStoreGridForces(
++                    sm_forces, threadLocalId, atomIndexOffset + threadLocalId, kp, 1.0F - scale, gm_coefficientsB);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (threadLocalId < blockForcesSize)
++        {
++            gm_forces[blockIndex * blockForcesSize + threadLocalId] += sm_forces[threadLocalId];
++        }
++    }
++}
+diff --git a/src/gromacs/gpu_utils/capabilities.h b/src/gromacs/gpu_utils/capabilities.h
+index 88c175f..09b3dd0 100644
+--- a/src/gromacs/gpu_utils/capabilities.h
++++ b/src/gromacs/gpu_utils/capabilities.h
+@@ -59,7 +59,7 @@ struct GpuConfigurationCapabilities
+     //! Whether this configuration supports running NB free energy kernels on the device
+     static constexpr bool NonbondedFE = Nonbonded && GMX_GPU_CUDA;
+     //! Whether this configuration supports running buffer operation kernels on the device
+-    static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running PME kernels on the device
+     static constexpr bool Pme = GMX_GPU;
+     //! Whether this configuration supports querying device stream for completion of all submitted tasks
+@@ -67,26 +67,26 @@ struct GpuConfigurationCapabilities
+     //! Whether this configuration supports using the param lookup table
+     static constexpr bool PmeParamLookupTable = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports PME pipelining
+-    static constexpr bool PmePipelining = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool PmePipelining = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports PME ThreadsPerAtomOrder
+-    static constexpr bool PmeSupportsThreadsPerAtomOrder = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool PmeSupportsThreadsPerAtomOrder = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports PME max gridsize setting
+     static constexpr bool PmeDynamicMaxGridSize = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports PME solve kernels with less than 4 warps
+-    static constexpr bool PmeSolveNeedsAtLeastFourWarps = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool PmeSolveNeedsAtLeastFourWarps = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running FFT kernels on the device
+     static constexpr bool Fft = GMX_GPU
+                                 && (GMX_GPU_FFT_MKL || GMX_GPU_FFT_ROCFFT || GMX_GPU_FFT_HIPFFT
+                                     || GMX_GPU_FFT_BBFFT || GMX_GPU_FFT_ONEMATH || GMX_GPU_FFT_VKFFT
+-                                    || GMX_GPU_FFT_CUFFT || GMX_GPU_FFT_CLFFT);
++                                    || GMX_GPU_FFT_CUFFT || GMX_GPU_FFT_CLFFT || GMX_GPU_METAL);
+     //! Whether this configuration supports running bonded kernels on the device
+-    static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running update+LINCS+SETTLE kernels on the device
+-    static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running the direct GPU communication path with thread-MPI
+     static constexpr bool ThreadMpiDirectComm = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports running the direct GPU communication path with library-MPI
+-    static constexpr bool LibraryMpiDirectComm = GMX_GPU && !GMX_GPU_OPENCL;
++    static constexpr bool LibraryMpiDirectComm = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running the direct GPU communication path for the current build type
+     static constexpr bool MpiDirectComm =
+             (GMX_THREAD_MPI && ThreadMpiDirectComm) || (GMX_LIB_MPI && LibraryMpiDirectComm);
+diff --git a/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp b/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
+index 112e670..78f6160 100644
+--- a/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
++++ b/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
+@@ -149,7 +149,7 @@ bool inputSupportsListedForcesGpu(const t_inputrec& ir, const gmx_mtop_t& mtop,
+     return errorReasons.isEmpty();
+ }
+ 
+-#if !GMX_GPU || GMX_GPU_OPENCL
++#if !GMX_GPU || GMX_GPU_OPENCL || GMX_GPU_METAL
+ 
+ class ListedForcesGpu::Impl
+ {
+@@ -199,6 +199,6 @@ void ListedForcesGpu::waitAccumulateEnergyTerms(gmx_enerdata_t* /* enerd */) {}
+ 
+ void ListedForcesGpu::clearEnergies() {}
+ 
+-#endif // !GMX_GPU || GMX_GPU_OPENCL
++#endif // !GMX_GPU || GMX_GPU_OPENCL || GMX_GPU_METAL
+ 
+ } // namespace gmx
