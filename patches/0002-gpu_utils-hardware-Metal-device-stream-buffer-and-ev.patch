@@ -1,7 +1,7 @@
-From 14c94bdaa75ee4f0a230d9bc52dec319ee84501d Mon Sep 17 00:00:00 2001
+From a309267733b5b2190317b5ceb0b4fe33b2261ea6 Mon Sep 17 00:00:00 2001
 From: sachinharle <238786218+sachinharle@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 09:23:08 +0530
-Subject: [PATCH 2/4] gpu_utils, hardware: Metal device, stream, buffer and 
+Date: Tue, 22 Dec 2026 12:39:47 +0530
+Subject: [PATCH 2/6] gpu_utils, hardware: Metal device, stream, buffer and
  event layer
 
 A plain C++ runtime interface (metal_runtime.h) over an Objective-C++
@@ -11,6 +11,11 @@ storage; device-to-host copies land at host synchronization points; events
 are MTLSharedEvent signals so streams can wait on each other on the GPU.
 Timing uses command-buffer GPU timestamps. Device detection reports the
 system Metal device with its GPU core count.
+
+metalutils.h provides prepareGpuKernelArguments() and launchGpuKernel()
+with the OpenCL signatures, for code shared between backends such as PME.
+Kernel compile and pipeline errors are thrown outside autorelease pools,
+so they reach the user as GROMACS errors.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -23,20 +28,20 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/gromacs/gpu_utils/device_stream.h         |  17 +
  src/gromacs/gpu_utils/device_stream_metal.cpp |  49 ++
  src/gromacs/gpu_utils/devicebuffer.h          |   2 +
- src/gromacs/gpu_utils/devicebuffer_datatype.h |  37 ++
- src/gromacs/gpu_utils/devicebuffer_metal.h    | 176 ++++++
+ src/gromacs/gpu_utils/devicebuffer_datatype.h |  37 +
+ src/gromacs/gpu_utils/devicebuffer_metal.h    | 176 +++++
  src/gromacs/gpu_utils/gpu_utils.cpp           |   2 +-
  src/gromacs/gpu_utils/gpuregiontimer_metal.h  |  68 ++
  src/gromacs/gpu_utils/gputraits.h             |   2 +
  src/gromacs/gpu_utils/gputraits_metal.h       |  62 ++
- src/gromacs/gpu_utils/metal_runtime.h         | 158 +++++
- src/gromacs/gpu_utils/metal_runtime.mm        | 587 ++++++++++++++++++
- src/gromacs/gpu_utils/metalutils.h            |  24 +
+ src/gromacs/gpu_utils/metal_runtime.h         | 177 +++++
+ src/gromacs/gpu_utils/metal_runtime.mm        | 641 ++++++++++++++++++
+ src/gromacs/gpu_utils/metalutils.h            |  87 +++
  src/gromacs/hardware/CMakeLists.txt           |   4 +
  src/gromacs/hardware/device_information.h     |   8 +
  .../hardware/device_management_metal.cpp      |  96 +++
  src/gromacs/taskassignment/decidegpuusage.cpp |   3 +
- 22 files changed, 1406 insertions(+), 1 deletion(-)
+ 22 files changed, 1542 insertions(+), 1 deletion(-)
  create mode 100644 src/gromacs/gpu_utils/device_context_metal.cpp
  create mode 100644 src/gromacs/gpu_utils/device_event_metal.h
  create mode 100644 src/gromacs/gpu_utils/device_stream_metal.cpp
@@ -719,10 +724,10 @@ index 0000000..9e56900
 +#endif
 diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
 new file mode 100644
-index 0000000..89b97e7
+index 0000000..642cda3
 --- /dev/null
 +++ b/src/gromacs/gpu_utils/metal_runtime.h
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,177 @@
 +/*
 + * This file is part of the GROMACS molecular simulation package.
 + *
@@ -855,7 +860,7 @@ index 0000000..89b97e7
 +//! Release a retained Metal object (library or pipeline).
 +void releaseObject(void* object);
 +
-+//! One kernel argument: either a buffer handle or inline bytes (at most 4 KiB).
++//! One kernel argument: inline bytes (at most 4 KiB) if \c bytes is set, else a buffer handle (may be null).
 +struct KernelArg
 +{
 +    void*       buffer = nullptr;
@@ -871,6 +876,25 @@ index 0000000..89b97e7
 +              size_t           numGroups,
 +              size_t           threadsPerGroup,
 +              void**           timingEvent);
++
++//! One dispatch of a 3D grid of threadgroups.
++struct Dispatch
++{
++    void*            pipeline = nullptr;
++    const KernelArg* args     = nullptr;
++    int              numArgs  = 0;
++    size_t           groups[3]  = { 1, 1, 1 }; //!< threadgroups per dimension
++    size_t           threads[3] = { 1, 1, 1 }; //!< threads per threadgroup per dimension
++};
++
++/*! \brief Enqueue several dispatches as one command buffer, in order.
++ *
++ * Each dispatch sees the memory written by the ones before it.
++ */
++void dispatchSequence(Stream* stream, const Dispatch* dispatches, int numDispatches, void** timingEvent);
++
++//! The largest threadgroup a pipeline can run.
++int pipelineMaxThreads(void* pipeline);
 +//! \}
 +
 +//! GPU time in ms of a timing event (a retained command buffer); waits for it to complete.
@@ -883,10 +907,10 @@ index 0000000..89b97e7
 +#endif
 diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
 new file mode 100644
-index 0000000..961e98d
+index 0000000..81ad3b7
 --- /dev/null
 +++ b/src/gromacs/gpu_utils/metal_runtime.mm
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,641 @@
 +/*
 + * This file is part of the GROMACS molecular simulation package.
 + *
@@ -914,6 +938,7 @@ index 0000000..961e98d
 +#include <string>
 +
 +#include "gromacs/utility/exceptions.h"
++#include "gromacs/utility/fatalerror.h"
 +#include "gromacs/utility/gmxassert.h"
 +
 +namespace gmx
@@ -945,14 +970,6 @@ index 0000000..961e98d
 +namespace
 +{
 +
-+void throwOnError(NSError* err, const char* what)
-+{
-+    if (err)
-+    {
-+        GMX_THROW(InternalError(std::string(what) + ": " + err.localizedDescription.UTF8String));
-+    }
-+}
-+
 +id<MTLDevice> device()
 +{
 +    static id<MTLDevice> s_device = MTLCreateSystemDefaultDevice();
@@ -969,7 +986,9 @@ index 0000000..961e98d
 +            msg += ": ";
 +            msg += cb.error.localizedDescription.UTF8String;
 +        }
-+        GMX_THROW(InternalError(msg));
++        // Unrecoverable, and usually inside an @autoreleasepool that an
++        // exception must not unwind through: report and exit.
++        gmx_fatal(FARGS, "%s", msg.c_str());
 +    }
 +}
 +
@@ -1126,7 +1145,7 @@ index 0000000..961e98d
 +    id<MTLCommandBuffer> cb = [stream->queue commandBuffer];
 +    if (!cb)
 +    {
-+        GMX_THROW(InternalError("Failed to create a Metal command buffer"));
++        gmx_fatal(FARGS, "Failed to create a Metal command buffer");
 +    }
 +    return cb;
 +}
@@ -1352,8 +1371,13 @@ index 0000000..961e98d
 +    return true;
 +}
 +
++// C++ exceptions must not unwind through @autoreleasepool blocks, so these
++// functions record an error inside the pool and throw after leaving it.
++
 +void* compileLibrary(const char* source)
 +{
++    void*       result = nullptr;
++    std::string error;
 +    @autoreleasepool
 +    {
 +        MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -1361,13 +1385,21 @@ index 0000000..961e98d
 +        opts.mathMode           = MTLMathModeFast;
 +        NSError*       err      = nil;
 +        id<MTLLibrary> lib = [device() newLibraryWithSource:@(source) options:opts error:&err];
-+        if (!lib)
++        if (lib)
 +        {
-+            throwOnError(err, "Failed to compile Metal kernels");
-+            GMX_THROW(InternalError("Failed to compile Metal kernels"));
++            result = (__bridge_retained void*)lib;
 +        }
-+        return (__bridge_retained void*)lib;
++        else
++        {
++            error = std::string("Failed to compile Metal kernels")
++                    + (err ? std::string(": ") + err.localizedDescription.UTF8String : std::string());
++        }
 +    }
++    if (!result)
++    {
++        GMX_THROW(InternalError(error));
++    }
++    return result;
 +}
 +
 +void* makePipeline(void*                   library,
@@ -1377,6 +1409,8 @@ index 0000000..961e98d
 +                   int                     requiredSimdWidth,
 +                   int                     threadsPerGroup)
 +{
++    void*       result = nullptr;
++    std::string error;
 +    @autoreleasepool
 +    {
 +        MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
@@ -1397,18 +1431,40 @@ index 0000000..961e98d
 +        id<MTLFunction> fn  = [(__bridge id<MTLLibrary>)library newFunctionWithName:@(name)
 +                                                                   constantValues:fc
 +                                                                            error:&err];
-+        throwOnError(err, "Failed to specialize Metal kernel");
-+        id<MTLComputePipelineState> pso = [device() newComputePipelineStateWithFunction:fn error:&err];
-+        throwOnError(err, "Failed to create Metal pipeline");
-+        if (int(pso.threadExecutionWidth) != requiredSimdWidth
-+            || int(pso.maxTotalThreadsPerThreadgroup) < threadsPerGroup)
++        id<MTLComputePipelineState> pso = nil;
++        if (!fn)
 +        {
-+            GMX_THROW(InternalError(std::string("Metal kernel ") + name + " needs " + std::to_string(requiredSimdWidth)
-+                                    + "-wide SIMD-groups and " + std::to_string(threadsPerGroup)
-+                                    + "-thread threadgroups"));
++            error = std::string("Failed to specialize Metal kernel ") + name;
 +        }
-+        return (__bridge_retained void*)pso;
++        else
++        {
++            pso = [device() newComputePipelineStateWithFunction:fn error:&err];
++            if (!pso)
++            {
++                error = std::string("Failed to create Metal pipeline ") + name;
++            }
++        }
++        if (!pso && err)
++        {
++            error += std::string(": ") + err.localizedDescription.UTF8String;
++        }
++        else if (pso
++                 && (int(pso.threadExecutionWidth) != requiredSimdWidth
++                     || int(pso.maxTotalThreadsPerThreadgroup) < threadsPerGroup))
++        {
++            error = std::string("Metal kernel ") + name + " needs " + std::to_string(requiredSimdWidth)
++                    + "-wide SIMD-groups and " + std::to_string(threadsPerGroup) + "-thread threadgroups";
++        }
++        else if (pso)
++        {
++            result = (__bridge_retained void*)pso;
++        }
 +    }
++    if (!result)
++    {
++        GMX_THROW(InternalError(error));
++    }
++    return result;
 +}
 +
 +void releaseObject(void* object)
@@ -1420,6 +1476,43 @@ index 0000000..961e98d
 +    }
 +}
 +
++void dispatchSequence(Stream* stream, const Dispatch* dispatches, int numDispatches, void** timingEvent)
++{
++    @autoreleasepool
++    {
++        id<MTLCommandBuffer>         cb  = beginCommandBuffer(stream);
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        for (int d = 0; d < numDispatches; d++)
++        {
++            const Dispatch& dispatch = dispatches[d];
++            if (d > 0)
++            {
++                // Each dispatch reads what the previous one wrote.
++                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
++            }
++            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)dispatch.pipeline];
++            for (int i = 0; i < dispatch.numArgs; i++)
++            {
++                const KernelArg& arg = dispatch.args[i];
++                if (!arg.bytes)
++                {
++                    // A buffer; may be null for arguments the kernel variant does not use.
++                    [enc setBuffer:(__bridge id<MTLBuffer>)arg.buffer offset:0 atIndex:i];
++                }
++                else
++                {
++                    GMX_ASSERT(arg.bytes && arg.size <= 4096, "Inline kernel arguments are limited to 4 KiB");
++                    [enc setBytes:arg.bytes length:arg.size atIndex:i];
++                }
++            }
++            [enc dispatchThreadgroups:MTLSizeMake(dispatch.groups[0], dispatch.groups[1], dispatch.groups[2])
++                threadsPerThreadgroup:MTLSizeMake(dispatch.threads[0], dispatch.threads[1], dispatch.threads[2])];
++        }
++        [enc endEncoding];
++        commitCommandBuffer(stream, cb, timingEvent);
++    }
++}
++
 +void dispatch(Stream*          stream,
 +              void*            pipeline,
 +              const KernelArg* args,
@@ -1428,28 +1521,13 @@ index 0000000..961e98d
 +              size_t           threadsPerGroup,
 +              void**           timingEvent)
 +{
-+    @autoreleasepool
-+    {
-+        id<MTLCommandBuffer>         cb  = beginCommandBuffer(stream);
-+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pipeline];
-+        for (int i = 0; i < numArgs; i++)
-+        {
-+            if (args[i].buffer)
-+            {
-+                [enc setBuffer:(__bridge id<MTLBuffer>)args[i].buffer offset:0 atIndex:i];
-+            }
-+            else
-+            {
-+                GMX_ASSERT(args[i].bytes && args[i].size <= 4096, "Inline kernel arguments are limited to 4 KiB");
-+                [enc setBytes:args[i].bytes length:args[i].size atIndex:i];
-+            }
-+        }
-+        [enc dispatchThreadgroups:MTLSizeMake(numGroups, 1, 1)
-+            threadsPerThreadgroup:MTLSizeMake(threadsPerGroup, 1, 1)];
-+        [enc endEncoding];
-+        commitCommandBuffer(stream, cb, timingEvent);
-+    }
++    const Dispatch d{ pipeline, args, numArgs, { numGroups, 1, 1 }, { threadsPerGroup, 1, 1 } };
++    dispatchSequence(stream, &d, 1, timingEvent);
++}
++
++int pipelineMaxThreads(void* pipeline)
++{
++    return static_cast<int>(((__bridge id<MTLComputePipelineState>)pipeline).maxTotalThreadsPerThreadgroup);
 +}
 +
 +double timingEventMilliseconds(void* timingEvent)
@@ -1476,10 +1554,10 @@ index 0000000..961e98d
 +} // namespace gmx
 diff --git a/src/gromacs/gpu_utils/metalutils.h b/src/gromacs/gpu_utils/metalutils.h
 new file mode 100644
-index 0000000..81388f3
+index 0000000..442dc93
 --- /dev/null
 +++ b/src/gromacs/gpu_utils/metalutils.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,87 @@
 +/*
 + * This file is part of the GROMACS molecular simulation package.
 + *
@@ -1494,13 +1572,76 @@ index 0000000..81388f3
 +#ifndef GMX_GPU_UTILS_METALUTILS_H
 +#define GMX_GPU_UTILS_METALUTILS_H
 +
++#include <vector>
++
 +#include "gromacs/gpu_utils/device_stream.h"
++#include "gromacs/gpu_utils/devicebuffer_datatype.h"
++#include "gromacs/gpu_utils/gputraits_metal.h"
 +#include "gromacs/gpu_utils/metal_runtime.h"
 +
 +/*! \brief Returns whether all tasks submitted to \p deviceStream have completed. */
 +static inline bool haveStreamTasksCompleted(const DeviceStream& deviceStream)
 +{
 +    return gmx::metal::isStreamIdle(deviceStream.stream());
++}
++
++namespace gmx
++{
++namespace metal
++{
++namespace detail
++{
++template<typename T>
++KernelArg toKernelArg(const TypedMetalBuffer<T>* buffer)
++{
++    KernelArg arg;
++    arg.buffer = buffer->handle();
++    return arg;
++}
++} // namespace detail
++} // namespace metal
++} // namespace gmx
++
++/*! \brief Collects kernel arguments, in the style of the other GPU backends.
++ *
++ * \p params (a plain struct) is passed as inline bytes at [[buffer(0)]];
++ * each following DeviceBuffer binds to the next buffer index.
++ * \p params must stay alive until launchGpuKernel() is called.
++ */
++template<typename Params, typename... Buffers>
++std::vector<gmx::metal::KernelArg> prepareGpuKernelArguments(void* /*kernel*/,
++                                                             const KernelLaunchConfig& /*config*/,
++                                                             const Params* params,
++                                                             const Buffers*... buffers)
++{
++    std::vector<gmx::metal::KernelArg> args;
++    args.reserve(1 + sizeof...(buffers));
++    gmx::metal::KernelArg paramsArg;
++    paramsArg.bytes = params;
++    paramsArg.size  = sizeof(Params);
++    args.push_back(paramsArg);
++    (args.push_back(gmx::metal::detail::toKernelArg(buffers)), ...);
++    return args;
++}
++
++/*! \brief Launches a Metal kernel (a compute pipeline) with arguments from prepareGpuKernelArguments(). */
++inline void launchGpuKernel(void*                                     kernel,
++                            const KernelLaunchConfig&                 config,
++                            const DeviceStream&                       deviceStream,
++                            CommandEvent*                             timingEvent,
++                            const char* /*kernelName*/,
++                            const std::vector<gmx::metal::KernelArg>& args)
++{
++    gmx::metal::Dispatch d;
++    d.pipeline = kernel;
++    d.args     = args.data();
++    d.numArgs  = static_cast<int>(args.size());
++    for (int i = 0; i < 3; i++)
++    {
++        d.groups[i]  = config.gridSize[i];
++        d.threads[i] = config.blockSize[i];
++    }
++    gmx::metal::dispatchSequence(deviceStream.stream(), &d, 1, timingEvent);
 +}
 +
 +#endif

@@ -1,13 +1,14 @@
-From e67d58208ff932d2bff884417e51b89fe6519e90 Mon Sep 17 00:00:00 2001
+From ffad990d7f42a0153c9f6f6ec08d4f214342f55e Mon Sep 17 00:00:00 2001
 From: sachinharle <238786218+sachinharle@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 09:23:08 +0530
-Subject: [PATCH 1/4] cmake: add GMX_GPU=Metal for Apple GPUs
+Date: Tue, 22 Dec 2026 12:39:47 +0530
+Subject: [PATCH 1/6] cmake: add GMX_GPU=Metal for Apple GPUs
 
 Adds Metal to the GMX_GPU choices, a GMX_GPU_METAL config define and
 cmake/gmxManageMetal.cmake, which enables Objective-C++, links the Metal,
 Foundation and IOKit frameworks and provides gmx_metal_embed_source() to
 embed Metal kernel sources in libgromacs (they are compiled at run time).
-Metal requires mixed precision, cluster size 8 and no GPU FFT library.
+Metal requires mixed precision and cluster size 8, and uses its own
+built-in GPU FFT, so GMX_GPU_FFT_LIBRARY must be none.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -63,7 +64,7 @@ index 5ae1723..f0d5603 100644
      else()
 diff --git a/cmake/gmxManageMetal.cmake b/cmake/gmxManageMetal.cmake
 new file mode 100644
-index 0000000..c1bfb52
+index 0000000..8d014b7
 --- /dev/null
 +++ b/cmake/gmxManageMetal.cmake
 @@ -0,0 +1,48 @@
@@ -87,7 +88,7 @@ index 0000000..c1bfb52
 +endif()
 +string(TOUPPER "${GMX_GPU_FFT_LIBRARY}" _gmx_metal_fft)
 +if(_gmx_metal_fft AND NOT _gmx_metal_fft STREQUAL "NONE")
-+    message(FATAL_ERROR "The Metal build does not support a GPU FFT library yet; use -DGMX_GPU_FFT_LIBRARY=none")
++    message(FATAL_ERROR "The Metal build uses its own built-in GPU FFT; use -DGMX_GPU_FFT_LIBRARY=none")
 +endif()
 +
 +enable_language(OBJCXX)

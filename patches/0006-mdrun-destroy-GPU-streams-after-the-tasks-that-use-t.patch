@@ -1,0 +1,44 @@
+From 9b0d013a803f3126ab4b3431ca70cef1c4600840 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:39:47 +0530
+Subject: [PATCH 6/6] mdrun: destroy GPU streams after the tasks that use them
+ on exceptions
+
+Mdrunner::mdrunner() resets the forcerec before the DeviceStreamManager on
+its normal exit path, because GPU tasks synchronize their streams when they
+are destroyed. When an exception unwinds the function, the locals were
+destroyed in the opposite order, so a failure after GPU setup (for example
+a PME kernel compile error) crashed instead of reporting the error. Declare
+the stream manager first so unwinding uses the same order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/mdrun/runner.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/gromacs/mdrun/runner.cpp b/src/gromacs/mdrun/runner.cpp
+index f6d5491..4c6435f 100644
+--- a/src/gromacs/mdrun/runner.cpp
++++ b/src/gromacs/mdrun/runner.cpp
+@@ -827,7 +827,11 @@ static bool localStateHasFillerParticles(const gmx_mtop_t& mtop,
+ 
+ int Mdrunner::mdrunner()
+ {
+-    std::unique_ptr<t_forcerec> fr;
++    // Declared before the forcerec, so that when an exception unwinds this
++    // function the GPU streams outlive the GPU tasks that synchronize them on
++    // destruction (the normal exit path resets them explicitly in this order).
++    std::unique_ptr<DeviceStreamManager> deviceStreamManager = nullptr;
++    std::unique_ptr<t_forcerec>          fr;
+     real                        ewaldcoeff_q     = 0;
+     real                        ewaldcoeff_lj    = 0;
+     int                         nChargePerturbed = -1, nTypePerturbed = 0;
+@@ -1659,8 +1663,6 @@ int Mdrunner::mdrunner()
+     const bool printHostName = (cr->commMySim.isParallel());
+     gpuTaskAssignments.reportGpuUsage(mdlog, printHostName, pmeRunMode, runScheduleWork.simulationWork);
+ 
+-    std::unique_ptr<DeviceStreamManager> deviceStreamManager = nullptr;
+-
+     if (deviceInfo != nullptr)
+     {
+         if (runScheduleWork.simulationWork.havePpDomainDecomposition && thisRankHasPPDuty(cr->dd))

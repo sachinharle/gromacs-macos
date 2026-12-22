@@ -29,13 +29,15 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 0 | Standalone LJ + reaction-field kernel, CPU reference, tests | `metal/` | **done** |
 | 1 | Port the NBNXM cluster-pair kernel (from `src/gromacs/nbnxm/opencl/nbnxm_ocl_kernel.clh`) to MSL, Ewald and LJ-PME variants, exclusion masks, pruning kernel | `metal/` | **done** (standalone; list built on the CPU by `metal/`) |
 | 2 | `GMX_GPU=Metal` in CMake; `DeviceContext`, `DeviceStream`, `DeviceBuffer`, `GpuEventSynchronizer` implementations in `src/gromacs/gpu_utils/`; hook the kernels into `nbnxm/metal/` | `patches/` | **done**: `mdrun -nb gpu` runs short-range non-bonded on the GPU |
-| 3 | PME on the GPU: spread/gather kernels plus VkFFT's Metal backend for the 3D FFT | `patches/` | planned |
+| 3 | PME on the GPU: spline/spread, solve and gather kernels, and a 3D FFT | `patches/` | **done**: `mdrun -pme gpu` runs all of PME on the GPU, with a built-in Metal FFT instead of VkFFT |
 | 4 | GPU update and constraints (LINCS/SETTLE), bonded interactions, GPU-resident steps | `patches/` | planned |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
-GROMACS' own test suite (`ctest -L GTest`) and regression tests are still
-to be run against the Metal build.
+In phase 3, these GROMACS unit tests pass in a clean Metal build:
+`ewald-test`, `fft-test`, `nbnxm-test` and `gpu_utils-test`. The PME and
+FFT tests run on the GPU. The rest of the unit tests and the regression
+tests have not been run against the Metal build yet.
 
 ## Phase 0 details
 
@@ -222,6 +224,115 @@ what phases 3 and 4 move to the GPU.
 
 - The `X / q H2D` GPU timer reads zero. Upload timing is probably not
   attributed correctly yet.
-- GROMACS' unit tests and regression tests have not been run against the
-  Metal build.
+- Only some of GROMACS' unit tests have been run against the Metal build
+  (see phase 3), and none of the regression tests.
 - Free-energy kernels are not implemented (`mdrun` keeps those on the CPU).
+
+## Phase 3 details
+
+`mdrun -pme gpu` (the default when the GPU does non-bonded work) runs all of
+PME on the GPU: spline computation and charge spreading, the forward 3D FFT,
+the reciprocal-space solve with energy and virial, the inverse FFT and
+force gathering. `-pmefft cpu` runs only spread and gather on the GPU.
+
+**Kernels** (`ewald/pme_metal_kernels.metal`). These port the OpenCL PME
+kernels to MSL and are driven by the PME GPU host code shared with
+OpenCL, CUDA and SYCL (`pme_gpu_internal.cpp`):
+
+| Kernel | Notes |
+|---|---|
+| spline and spread | 16 threads per atom, threadgroups of 256; charges added to the grid with `atomic_float` |
+| solve | one pipeline per grid ordering, with and without energy and virial; reduction with `simd_sum`, then threadgroup memory, then one atomic add per threadgroup |
+| gather | 16 threads per atom; force sums with `simd_shuffle_xor` |
+
+Function constants pick the variant (spline computation, spreading, one or
+two grids, grid ordering, energy and virial). The kernel parameters
+(`PmeGpuKernelParams`) are passed as inline bytes. Their layout comes from
+`pme_gpu_types.h`, compiled into the kernel source, and `static_assert`s
+check its size and field offsets against the host values. `metalutils.h`
+provides `prepareGpuKernelArguments()` and `launchGpuKernel()` with the
+OpenCL signatures, so the shared host code needs no Metal-specific paths.
+
+As with OpenCL, the unsupported options are:
+
+- the ThreadsPerAtom::Order layout;
+- PME decomposition over several GPUs;
+- GPU-direct PME–PP communication;
+- PME pipelining.
+
+**FFT** (`fft/gpu_3dfft_metal.cpp`, `fft/gpu_3dfft_metal_kernels.metal`).
+The roadmap planned to use VkFFT's Metal backend. That needs Apple's
+`metal-cpp` headers as an extra dependency. Instead, a built-in FFT
+(`FftBackend::Metal`, reported as "GPU FFT library: Metal (built-in)")
+does the out-of-place real-to-complex and complex-to-real transforms PME
+needs. How it works:
+
+- Each 3D transform is three batched 1D passes (z, then y, then x, reversed
+  for the inverse) encoded in one command buffer.
+- Each line is transformed in threadgroup memory by a mixed-radix Stockham
+  FFT. Each radix (2, 3, 4, 5, 7, 11, 13) is its own unrolled stage.
+- Any other prime factor falls back to a direct DFT.
+- Twiddle factors are computed in double precision on the host.
+- Grid dimensions up to 1024 are supported, far beyond normal PME grids.
+
+GROMACS' `fft-test` passes with it.
+
+**Validation.** Compared with CPU PME, using the CPU build as the reference:
+
+- `scripts/validate-metal.sh` now also runs PME on the GPU for every PME
+  electrostatics flavour. It compares the reciprocal-space energy over the
+  rerun frames, and the step-0 pressure and every atom's force. On an M4 Pro:
+
+  | Flavour | max rel. ΔE_recip | RMS rel. ΔF | max ΔP (bar) |
+  |---|---|---|---|
+  | Ewald | 4.2e-6 | 2.1e-6 | 0.04 |
+  | Ewald, twin cut-off | 4.2e-6 | 2.0e-6 | 0.09 |
+  | LJ force switch | 5.7e-6 | 2.1e-6 | 0.06 |
+  | LJ potential switch | 5.4e-6 | 2.0e-6 | 0.05 |
+  | Ewald, LB rule | 4.1e-6 | 2.1e-6 | 0.06 |
+
+- Grids that use every radix and odd sizes give the same agreement (about
+  2.1e-6 RMS relative force difference, E_recip to 1e-5): 37×44×45,
+  64×63×50, 17×128×96, 120×98×81, 84³ and 26×33×39.
+- GROMACS' `ewald-test` passes on the GPU: 96 spline/spread, gather and
+  solve tests run there. The other 96 GPU cases are skipped, as on other
+  GPUs, because they use interpolation orders other than 4.
+- A 4 ps NVT run of the 12k water box gives T = 300.46 K (CPU 300.09 K), and
+  the conserved energy agrees with the CPU run to 5e-5.
+
+**Performance.** Same systems and settings as phase 2:
+
+| System | CPU only | Metal non-bonded + CPU PME | Metal non-bonded + GPU PME |
+|---|---|---|---|
+| 12,165 atoms | 103 ns/day | 170 ns/day | 196 ns/day (1.9×) |
+| 97,320 atoms | 21.7 ns/day | 57–60 ns/day | 73.7 ns/day (3.4×) |
+
+At 97k atoms with an 84³ grid, the GPU timings per step are:
+
+| Kernel | Time per step |
+|---|---|
+| non-bonded | 0.90 ms |
+| spread | 0.14 ms |
+| forward FFT | 1.0 ms |
+| solve | 0.02 ms |
+| inverse FFT | 0.16 ms |
+| gather | 0.09 ms |
+
+The forward FFT time includes waiting behind the non-bonded kernel on the
+other queue, so its real cost is lower. It also transforms the real z lines
+as complex ones, so a real-input FFT would roughly halve that pass. PME
+tuning works and settles on a finer grid than the CPU-PME run would.
+
+**Known gaps:**
+
+- No PME decomposition or GPU-direct PME–PP communication (as with OpenCL).
+- PME GPU timings are off by default in upstream GROMACS, so the log's GPU
+  timing table does not list PME kernels.
+- Update, constraints and bonded interactions are still on the CPU; that is
+  phase 4.
+
+Fixed along the way, in GROMACS itself (patch 0006): when an error was
+thrown after the GPU streams existed, such as a kernel compile failure,
+`mdrun` crashed while unwinding instead of printing the error. The stream
+manager is now destroyed after the tasks that use it, as on the normal exit
+path.
