@@ -1,0 +1,822 @@
+From 0fd3da900c64067d9043f0982008e0f7eda78c40 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:39:47 +0530
+Subject: [PATCH 4/9] fft: built-in Metal GPU FFT backend
+
+Gpu3dFft::ImplMetal does the out-of-place real-to-complex and
+complex-to-real 3D transforms PME needs as three batched 1D passes (z, y, x)
+in one command buffer. Each line is transformed in threadgroup memory by a
+mixed-radix Stockham FFT with radices 2, 3, 4, 5, 7, 11 and 13, and a direct
+DFT for any other prime factor; twiddles are computed in double precision
+on the host. Lines up to 1024 points are supported. The FFT test suite
+runs it as FftBackend::Metal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/fft/CMakeLists.txt                |  10 +
+ src/gromacs/fft/binary_information.cpp        |   6 +-
+ src/gromacs/fft/fft5d.cpp                     |   2 +-
+ src/gromacs/fft/gpu_3dfft.cpp                 |  22 ++
+ src/gromacs/fft/gpu_3dfft.h                   |   2 +
+ src/gromacs/fft/gpu_3dfft_metal.cpp           | 323 ++++++++++++++++++
+ src/gromacs/fft/gpu_3dfft_metal.h             |  63 ++++
+ src/gromacs/fft/gpu_3dfft_metal_kernels.metal | 265 ++++++++++++++
+ src/gromacs/fft/tests/fft.cpp                 |   2 +
+ 9 files changed, 693 insertions(+), 2 deletions(-)
+ create mode 100644 src/gromacs/fft/gpu_3dfft_metal.cpp
+ create mode 100644 src/gromacs/fft/gpu_3dfft_metal.h
+ create mode 100644 src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+
+diff --git a/src/gromacs/fft/CMakeLists.txt b/src/gromacs/fft/CMakeLists.txt
+index 4172824..992a50c 100644
+--- a/src/gromacs/fft/CMakeLists.txt
++++ b/src/gromacs/fft/CMakeLists.txt
+@@ -122,6 +122,16 @@ elseif (GMX_GPU_OPENCL)
+             gpu_3dfft.cpp
+             )
+     endif()
++elseif (GMX_GPU_METAL)
++    gmx_add_libgromacs_sources(
++        gpu_3dfft_metal.cpp
++        gpu_3dfft_impl.cpp
++        gpu_3dfft.cpp
++        )
++    # The kernels are compiled at run time from source embedded in libgromacs.
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/gpu_3dfft_metal_kernels.metal
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/gpu_3dfft_metal_kernels_source.h
++                           c_gpu3dfftMetalKernelSource)
+ elseif (GMX_GPU_SYCL)
+     set(_sycl_fft_sources gpu_3dfft.cpp gpu_3dfft_impl.cpp gpu_3dfft_sycl.cpp)
+     if (GMX_GPU_FFT_MKL OR GMX_GPU_FFT_ONEMATH)
+diff --git a/src/gromacs/fft/binary_information.cpp b/src/gromacs/fft/binary_information.cpp
+index 400802d..2859aec 100644
+--- a/src/gromacs/fft/binary_information.cpp
++++ b/src/gromacs/fft/binary_information.cpp
+@@ -142,7 +142,11 @@ std::string gpuFftDescription()
+ {
+     if (GMX_GPU)
+     {
+-        if (GMX_GPU_FFT_CUFFT)
++        if (GMX_GPU_METAL)
++        {
++            return "Metal (built-in)";
++        }
++        else if (GMX_GPU_FFT_CUFFT)
+         {
+             return "cuFFT";
+         }
+diff --git a/src/gromacs/fft/fft5d.cpp b/src/gromacs/fft/fft5d.cpp
+index b977b09..ef1f129 100644
+--- a/src/gromacs/fft/fft5d.cpp
++++ b/src/gromacs/fft/fft5d.cpp
+@@ -136,7 +136,7 @@ static int vmax(const int* a, int s)
+     return max;
+ }
+ 
+-static constexpr bool allocatePmeGpuMixedMode = (GMX_GPU && !GMX_GPU_OPENCL);
++static constexpr bool allocatePmeGpuMixedMode = (GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL);
+ 
+ 
+ /* NxMxK the size of the data
+diff --git a/src/gromacs/fft/gpu_3dfft.cpp b/src/gromacs/fft/gpu_3dfft.cpp
+index 1acb283..3b66015 100644
+--- a/src/gromacs/fft/gpu_3dfft.cpp
++++ b/src/gromacs/fft/gpu_3dfft.cpp
+@@ -60,6 +60,8 @@
+ #    else
+ #        include "gpu_3dfft_ocl.h"
+ #    endif
++#elif GMX_GPU_METAL
++#    include "gpu_3dfft_metal.h"
+ #elif GMX_GPU_SYCL
+ #    include "gpu_3dfft_sycl.h"
+ #    if GMX_GPU_FFT_MKL || GMX_GPU_FFT_ONEMATH
+@@ -223,6 +225,26 @@ Gpu3dFft::Gpu3dFft(FftBackend           backend,
+ #    endif
+         default: GMX_THROW(InternalError("Unsupported FFT backend requested"));
+     }
++#elif GMX_GPU_METAL
++    switch (backend)
++    {
++        case FftBackend::Metal:
++            impl_ = std::make_unique<Gpu3dFft::ImplMetal>(allocateRealGrid,
++                                                          comm,
++                                                          gridSizesInXForEachRank,
++                                                          gridSizesInYForEachRank,
++                                                          nz,
++                                                          performOutOfPlaceFFT,
++                                                          context,
++                                                          pmeStream,
++                                                          realGridSize,
++                                                          realGridSizePadded,
++                                                          complexGridSizePadded,
++                                                          realGrid,
++                                                          complexGrid);
++            break;
++        default: GMX_THROW(InternalError("Unsupported FFT backend requested"));
++    }
+ #elif GMX_GPU_SYCL
+     switch (backend)
+     {
+diff --git a/src/gromacs/fft/gpu_3dfft.h b/src/gromacs/fft/gpu_3dfft.h
+index 7ca9919..586c86e 100644
+--- a/src/gromacs/fft/gpu_3dfft.h
++++ b/src/gromacs/fft/gpu_3dfft.h
+@@ -83,6 +83,7 @@ enum class FftBackend
+     Sycl,               //!< stubs for not supported configurations
+     HipVkfft,           //!< supports only single-GPU
+     HipRocfft,          //!< supports only single-GPU
++    Metal,              //!< Metal (built-in kernels)
+     Count
+ };
+ 
+@@ -149,6 +150,7 @@ private:
+     class ImplSycl;
+     class ImplHipVkFft;
+     class ImplHipRocfft;
++    class ImplMetal;
+ 
+     template<typename backend_tag>
+     class ImplHeFfte;
+diff --git a/src/gromacs/fft/gpu_3dfft_metal.cpp b/src/gromacs/fft/gpu_3dfft_metal.cpp
+new file mode 100644
+index 0000000..907fdfe
+--- /dev/null
++++ b/src/gromacs/fft/gpu_3dfft_metal.cpp
+@@ -0,0 +1,323 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Implements the GPU 3D FFT routines for the Metal backend.
++ *
++ *  The real-to-complex transform is three passes of batched 1D FFTs
++ *  (z: real to complex; then y and x: complex to complex), encoded as one
++ *  command buffer; the complex-to-real transform runs them in reverse. The
++ *  kernels are in gpu_3dfft_metal_kernels.metal.
++ *
++ *  \ingroup module_fft
++ */
++
++#include "gmxpre.h"
++
++#include "gpu_3dfft_metal.h"
++
++#include <cmath>
++#include <cstring>
++
++#include <algorithm>
++#include <array>
++#include <mutex>
++#include <vector>
++
++#include "gromacs/gpu_utils/device_stream.h"
++#include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/utility/arrayref.h"
++#include "gromacs/utility/exceptions.h"
++#include "gromacs/utility/gmxassert.h"
++#include "gromacs/utility/stringutil.h"
++
++#include "gpu_3dfft_metal_kernels_source.h"
++
++namespace gmx
++{
++
++namespace
++{
++
++constexpr int c_maxLineLength = 1024; //!< must match the kernel
++constexpr int c_maxRadices    = 16;   //!< must match the kernel
++constexpr int c_maxThreads    = 256;
++
++//! Must match FftLinePass in gpu_3dfft_metal_kernels.metal.
++struct FftLinePass
++{
++    int n;
++    int mode;
++    int inverse;
++    int numLines;
++    int linesPerGroup;
++    int lineCount1;
++    int inElementStride;
++    int inStride0;
++    int inStride1;
++    int outElementStride;
++    int outStride0;
++    int outStride1;
++    int numRadices;
++    int radices[c_maxRadices];
++};
++
++enum FftLineMode : int
++{
++    ComplexToComplex = 0,
++    RealToComplex    = 1,
++    ComplexToReal    = 2,
++};
++
++//! The kernel pipeline is shared by all FFT setups (there is one Metal device).
++void* fftPipeline()
++{
++    static void*          pipeline = nullptr;
++    static std::once_flag once;
++    std::call_once(once, [] {
++        void* library = metal::compileLibrary(c_gpu3dfftMetalKernelSource);
++        pipeline      = metal::makePipeline(library, "fftLinesKernel", nullptr, 0, 32, c_maxThreads);
++        metal::releaseObject(library);
++    });
++    return pipeline;
++}
++
++//! Splits \p n into the radices of a Stockham FFT; returns false when a prime factor is too large.
++bool factorize(int n, std::vector<int>* radices)
++{
++    radices->clear();
++    while (n % 4 == 0)
++    {
++        radices->push_back(4);
++        n /= 4;
++    }
++    for (int p : { 2, 3, 5, 7, 11, 13 })
++    {
++        while (n % p == 0)
++        {
++            radices->push_back(p);
++            n /= p;
++        }
++    }
++    return n == 1 && static_cast<int>(radices->size()) <= c_maxRadices;
++}
++
++int roundUp(int value, int multiple)
++{
++    return ((value + multiple - 1) / multiple) * multiple;
++}
++
++} // namespace
++
++//! A pass of 1D FFTs, ready to dispatch.
++struct LinePassLaunch
++{
++    FftLinePass pass;
++    void*       in;
++    void*       out;
++    void*       twiddles;
++    size_t      numGroups;
++    size_t      threadsPerGroup;
++};
++
++class Gpu3dFft::ImplMetal::Impl
++{
++public:
++    Impl(const DeviceStream& pmeStream,
++         const ivec          realGridSize,
++         const ivec          realGridSizePadded,
++         const ivec          complexGridSizePadded,
++         void*               realGrid,
++         void*               complexGrid);
++    ~Impl();
++
++    void perform(gmx_fft_direction dir, CommandEvent* timingEvent);
++
++private:
++    LinePassLaunch makePass(int dim, int mode, bool inverse, int numLines, int lineCount1, int inElementStride, int inStride0, int inStride1, int outElementStride, int outStride0, int outStride1, void* in, void* out) const;
++
++    const DeviceStream&       stream_;
++    void*                     pipeline_;
++    std::array<int, DIM>      n_;
++    std::array<void*, DIM>    twiddles_ = { nullptr, nullptr, nullptr };
++    std::array<LinePassLaunch, DIM> forward_;
++    std::array<LinePassLaunch, DIM> backward_;
++};
++
++Gpu3dFft::ImplMetal::Impl::Impl(const DeviceStream& pmeStream,
++                                const ivec          realGridSize,
++                                const ivec          realGridSizePadded,
++                                const ivec          complexGridSizePadded,
++                                void*               realGrid,
++                                void*               complexGrid) :
++    stream_(pmeStream), pipeline_(fftPipeline())
++{
++    for (int d = 0; d < DIM; d++)
++    {
++        const int n = realGridSize[d];
++        n_[d]       = n;
++        if (n > c_maxLineLength)
++        {
++            GMX_THROW(NotImplementedError(formatString(
++                    "The Metal FFT supports PME grid dimensions up to %d, not %d", c_maxLineLength, n)));
++        }
++        // Twiddle table exp(-2 pi i k / n), computed in double precision.
++        twiddles_[d] = metal::allocateBuffer(sizeof(float) * 2 * n);
++        auto* table  = static_cast<float*>(metal::bufferContents(twiddles_[d]));
++        for (int k = 0; k < n; k++)
++        {
++            const double angle = -2.0 * M_PI * k / n;
++            table[2 * k]       = static_cast<float>(std::cos(angle));
++            table[2 * k + 1]   = static_cast<float>(std::sin(angle));
++        }
++    }
++
++    const int nx  = realGridSize[XX];
++    const int ny  = realGridSize[YY];
++    const int nzc = realGridSize[ZZ] / 2 + 1;
++    // Element strides of the real and complex grids (in floats and float pairs).
++    const int rsy = realGridSizePadded[ZZ];
++    const int rsx = realGridSizePadded[YY] * realGridSizePadded[ZZ];
++    const int csy = complexGridSizePadded[ZZ];
++    const int csx = complexGridSizePadded[YY] * complexGridSizePadded[ZZ];
++
++    for (bool inverse : { false, true })
++    {
++        auto& passes = inverse ? backward_ : forward_;
++        // z lines, indexed (x, y)
++        passes[ZZ] = inverse ? makePass(ZZ, ComplexToReal, true, nx * ny, ny, 1, csx, csy, 1, rsx, rsy, complexGrid, realGrid)
++                             : makePass(ZZ, RealToComplex, false, nx * ny, ny, 1, rsx, rsy, 1, csx, csy, realGrid, complexGrid);
++        // y lines, indexed (x, z)
++        passes[YY] = makePass(YY, ComplexToComplex, inverse, nx * nzc, nzc, csy, csx, 1, csy, csx, 1, complexGrid, complexGrid);
++        // x lines, indexed (y, z)
++        passes[XX] = makePass(XX, ComplexToComplex, inverse, ny * nzc, nzc, csx, csy, 1, csx, csy, 1, complexGrid, complexGrid);
++    }
++}
++
++LinePassLaunch Gpu3dFft::ImplMetal::Impl::makePass(int   dim,
++                                                   int   mode,
++                                                   bool  inverse,
++                                                   int   numLines,
++                                                   int   lineCount1,
++                                                   int   inElementStride,
++                                                   int   inStride0,
++                                                   int   inStride1,
++                                                   int   outElementStride,
++                                                   int   outStride0,
++                                                   int   outStride1,
++                                                   void* in,
++                                                   void* out) const
++{
++    LinePassLaunch launch{};
++    FftLinePass&   p = launch.pass;
++    p.n              = n_[dim];
++    p.mode           = mode;
++    p.inverse        = inverse ? 1 : 0;
++    p.numLines       = numLines;
++    p.linesPerGroup  = std::max(1, c_maxLineLength / p.n);
++    p.lineCount1     = lineCount1;
++    p.inElementStride  = inElementStride;
++    p.inStride0        = inStride0;
++    p.inStride1        = inStride1;
++    p.outElementStride = outElementStride;
++    p.outStride0       = outStride0;
++    p.outStride1       = outStride1;
++
++    std::vector<int> radices;
++    if (factorize(p.n, &radices))
++    {
++        p.numRadices = static_cast<int>(radices.size());
++        std::copy(radices.begin(), radices.end(), p.radices);
++    }
++    else
++    {
++        p.numRadices = 0; // direct DFT
++    }
++
++    launch.in              = in;
++    launch.out             = out;
++    launch.twiddles        = twiddles_[dim];
++    launch.numGroups       = (numLines + p.linesPerGroup - 1) / p.linesPerGroup;
++    launch.threadsPerGroup = std::clamp(roundUp(p.linesPerGroup * p.n / 2, 32), 32, c_maxThreads);
++    return launch;
++}
++
++Gpu3dFft::ImplMetal::Impl::~Impl()
++{
++    for (void* t : twiddles_)
++    {
++        if (t)
++        {
++            metal::releaseBuffer(t);
++        }
++    }
++}
++
++void Gpu3dFft::ImplMetal::Impl::perform(gmx_fft_direction dir, CommandEvent* timingEvent)
++{
++    const bool forward = (dir == GMX_FFT_REAL_TO_COMPLEX);
++    GMX_RELEASE_ASSERT(forward || dir == GMX_FFT_COMPLEX_TO_REAL, "Only R2C and C2R 3D FFTs are supported");
++    const auto&      passes = forward ? forward_ : backward_;
++    const std::array<int, DIM> order = forward ? std::array<int, DIM>{ ZZ, YY, XX }
++                                               : std::array<int, DIM>{ XX, YY, ZZ };
++
++    std::array<std::array<metal::KernelArg, 4>, DIM> args;
++    std::array<metal::Dispatch, DIM>                 dispatches;
++    for (int i = 0; i < DIM; i++)
++    {
++        const LinePassLaunch& launch = passes[order[i]];
++        args[i][0].bytes             = &launch.pass;
++        args[i][0].size              = sizeof(FftLinePass);
++        args[i][1].buffer            = launch.in;
++        args[i][2].buffer            = launch.out;
++        args[i][3].buffer            = launch.twiddles;
++        dispatches[i].pipeline       = pipeline_;
++        dispatches[i].args           = args[i].data();
++        dispatches[i].numArgs        = 4;
++        dispatches[i].groups[0]      = launch.numGroups;
++        dispatches[i].threads[0]     = launch.threadsPerGroup;
++    }
++    metal::dispatchSequence(stream_.stream(), dispatches.data(), DIM, timingEvent);
++}
++
++Gpu3dFft::ImplMetal::ImplMetal(bool allocateGrids,
++                               MPI_Comm /*comm*/,
++                               ArrayRef<const int> gridSizesInXForEachRank,
++                               ArrayRef<const int> gridSizesInYForEachRank,
++                               const int /*nz*/,
++                               bool                 performOutOfPlaceFFT,
++                               const DeviceContext& context,
++                               const DeviceStream&  pmeStream,
++                               ivec                 realGridSize,
++                               ivec                 realGridSizePadded,
++                               ivec                 complexGridSizePadded,
++                               DeviceBuffer<float>* realGrid,
++                               DeviceBuffer<float>* complexGrid) :
++    Gpu3dFft::Impl::Impl(performOutOfPlaceFFT)
++{
++    GMX_RELEASE_ASSERT(allocateGrids == false, "Grids need to be pre-allocated");
++    GMX_RELEASE_ASSERT(gridSizesInXForEachRank.size() == 1 && gridSizesInYForEachRank.size() == 1,
++                       "FFT decomposition is not implemented with the Metal backend");
++    GMX_RELEASE_ASSERT(performOutOfPlaceFFT, "The Metal FFT is out of place");
++    GMX_RELEASE_ASSERT(realGrid && *realGrid, "Bad (null) input real-space grid");
++    GMX_RELEASE_ASSERT(complexGrid, "Bad (null) input complex grid");
++
++    allocateComplexGrid(complexGridSizePadded, realGrid, complexGrid, context);
++    impl_ = std::make_unique<Impl>(
++            pmeStream, realGridSize, realGridSizePadded, complexGridSizePadded, realGrid->handle(), complexGrid_.handle());
++}
++
++Gpu3dFft::ImplMetal::~ImplMetal()
++{
++    impl_.reset();
++    deallocateComplexGrid();
++}
++
++void Gpu3dFft::ImplMetal::perform3dFft(gmx_fft_direction dir, CommandEvent* timingEvent)
++{
++    impl_->perform(dir, timingEvent);
++}
++
++} // namespace gmx
+diff --git a/src/gromacs/fft/gpu_3dfft_metal.h b/src/gromacs/fft/gpu_3dfft_metal.h
+new file mode 100644
+index 0000000..7bf4926
+--- /dev/null
++++ b/src/gromacs/fft/gpu_3dfft_metal.h
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Declares the GPU 3D FFT routines for the Metal backend.
++ *
++ *  \ingroup module_fft
++ */
++#ifndef GMX_FFT_GPU_3DFFT_METAL_H
++#define GMX_FFT_GPU_3DFFT_METAL_H
++
++#include <memory>
++
++#include "gromacs/fft/fft.h"
++#include "gromacs/gpu_utils/devicebuffer_datatype.h"
++#include "gromacs/gpu_utils/gputraits.h"
++#include "gromacs/utility/gmxmpi.h"
++
++#include "gpu_3dfft_impl.h"
++
++class DeviceContext;
++class DeviceStream;
++
++namespace gmx
++{
++
++/*! \internal \brief
++ * A 3D FFT class performing R2C/C2R transforms with the built-in Metal kernels.
++ */
++class Gpu3dFft::ImplMetal : public Gpu3dFft::Impl
++{
++public:
++    //! \copydoc Gpu3dFft::Impl::Impl
++    ImplMetal(bool                 allocateGrids,
++              MPI_Comm             comm,
++              ArrayRef<const int>  gridSizesInXForEachRank,
++              ArrayRef<const int>  gridSizesInYForEachRank,
++              int                  nz,
++              bool                 performOutOfPlaceFFT,
++              const DeviceContext& context,
++              const DeviceStream&  pmeStream,
++              ivec                 realGridSize,
++              ivec                 realGridSizePadded,
++              ivec                 complexGridSizePadded,
++              DeviceBuffer<float>* realGrid,
++              DeviceBuffer<float>* complexGrid);
++
++    //! \copydoc Gpu3dFft::Impl::~Impl
++    ~ImplMetal() override;
++
++    //! \copydoc Gpu3dFft::Impl::perform3dFft
++    void perform3dFft(gmx_fft_direction dir, CommandEvent* timingEvent) override;
++
++private:
++    class Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
++} // namespace gmx
++
++#endif // GMX_FFT_GPU_3DFFT_METAL_H
+diff --git a/src/gromacs/fft/gpu_3dfft_metal_kernels.metal b/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+new file mode 100644
+index 0000000..fd50ee7
+--- /dev/null
++++ b/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+@@ -0,0 +1,265 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++/*! \internal \file
++ *  \brief Batched 1D FFTs along one dimension of a 3D grid, in Metal.
++ *
++ *  A 3D real-to-complex FFT is three dispatches of fftLinesKernel: R2C along
++ *  z, then C2C along y and x (and the reverse for complex-to-real). Each
++ *  threadgroup loads whole lines into threadgroup memory, transforms them with
++ *  a mixed-radix Stockham algorithm (radices 2, 3, 4, 5, 7, 11 and 13; lengths
++ *  with other prime factors use a direct DFT of the whole line) and writes
++ *  them back.
++ *  Transforms are unnormalized, as with cuFFT and FFTW.
++ *
++ *  Twiddle factors come from a table exp(-2 pi i k / n), k < n, computed in
++ *  double precision on the host.
++ */
++
++#include <metal_stdlib>
++using namespace metal;
++
++constant int c_maxLineLength = 1024; //!< elements of all lines in a threadgroup
++constant int c_maxRadices    = 16;
++
++enum FftLineMode : int
++{
++    ComplexToComplex = 0,
++    RealToComplex    = 1, //!< real input lines of length n, first n/2+1 outputs stored
++    ComplexToReal    = 2, //!< n/2+1 Hermitian inputs, real outputs
++};
++
++//! One pass over all lines along one dimension; must match FftLinePass in gpu_3dfft_metal.cpp.
++struct FftLinePass
++{
++    int n;             //!< transform length
++    int mode;          //!< FftLineMode
++    int inverse;       //!< 0: exp(-i...), 1: exp(+i...)
++    int numLines;      //!< total number of lines
++    int linesPerGroup; //!< lines handled by one threadgroup
++    int lineCount1;    //!< line index l = l0 * lineCount1 + l1
++    int inElementStride;
++    int inStride0;
++    int inStride1;
++    int outElementStride;
++    int outStride0;
++    int outStride1;
++    int numRadices; //!< 0: direct DFT
++    int radices[c_maxRadices];
++};
++
++static inline float2 cmul(float2 a, float2 b)
++{
++    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
++}
++
++/*! \brief One Stockham stage with radix R over all lines of the threadgroup.
++ *
++ * R is a template parameter so that the per-thread arrays stay in registers.
++ * sm_tw holds exp(-+2 pi i k / n); twStep = n / (Ns * R).
++ */
++template<int R>
++static inline void stockhamStage(threadgroup const float2* src,
++                                 threadgroup float2*       dst,
++                                 threadgroup const float2* sm_tw,
++                                 int                       n,
++                                 int                       Ns,
++                                 int                       numLines,
++                                 bool                      inverse,
++                                 uint                      tid,
++                                 uint                      tgSize)
++{
++    const int nOverR = n / R;
++    const int twStep = n / (Ns * R);
++    for (int w = tid; w < numLines * nOverR; w += tgSize)
++    {
++        const int line = w / nOverR;
++        const int j    = w - line * nOverR;
++        const int jNs  = j % Ns;
++
++        float2 v[R];
++#pragma unroll
++        for (int r = 0; r < R; r++)
++        {
++            v[r] = src[line * n + j + r * nOverR];
++        }
++        if (Ns > 1)
++        {
++            // jNs * r * twStep < n, so no wrap-around is needed
++#pragma unroll
++            for (int r = 1; r < R; r++)
++            {
++                v[r] = cmul(v[r], sm_tw[jNs * r * twStep]);
++            }
++        }
++
++        const int outBase = line * n + (j / Ns) * Ns * R + jNs;
++        if (R == 2)
++        {
++            dst[outBase]      = v[0] + v[1];
++            dst[outBase + Ns] = v[0] - v[1];
++        }
++        else if (R == 4)
++        {
++            // -i for the forward transform, +i for the inverse
++            const float  sgn = inverse ? 1.0F : -1.0F;
++            const float2 a0  = v[0] + v[2];
++            const float2 a1  = v[0] - v[2];
++            const float2 a2  = v[1] + v[3];
++            const float2 d   = v[1] - v[3];
++            const float2 a3  = float2(-sgn * d.y, sgn * d.x);
++            dst[outBase]          = a0 + a2;
++            dst[outBase + Ns]     = a1 + a3;
++            dst[outBase + 2 * Ns] = a0 - a2;
++            dst[outBase + 3 * Ns] = a1 - a3;
++        }
++        else
++        {
++            // Direct DFT of size R: exp(-+2 pi i r k / R) = sm_tw[((r k) mod R) * nOverR]
++#pragma unroll
++            for (int k = 0; k < R; k++)
++            {
++                float2 acc = v[0];
++#pragma unroll
++                for (int r = 1; r < R; r++)
++                {
++                    acc += cmul(v[r], sm_tw[((r * k) % R) * nOverR]);
++                }
++                dst[outBase + k * Ns] = acc;
++            }
++        }
++    }
++}
++
++kernel void fftLinesKernel(constant FftLinePass& pass        [[buffer(0)]],
++                           device const float*   gm_in       [[buffer(1)]],
++                           device float*         gm_out      [[buffer(2)]],
++                           device const float2*  gm_twiddles [[buffer(3)]],
++                           uint tid      [[thread_index_in_threadgroup]],
++                           uint tgSize   [[threads_per_threadgroup]],
++                           uint groupIdx [[threadgroup_position_in_grid]])
++{
++    threadgroup float2 sm_a[c_maxLineLength];
++    threadgroup float2 sm_b[c_maxLineLength];
++    threadgroup float2 sm_tw[c_maxLineLength];
++
++    const int n         = pass.n;
++    const int firstLine = groupIdx * pass.linesPerGroup;
++    const int numLines  = min(pass.linesPerGroup, pass.numLines - firstLine);
++    const int numElems  = numLines * n;
++    const float twSign  = pass.inverse ? -1.0F : 1.0F; // conjugate the table for the inverse
++
++    for (int k = tid; k < n; k += tgSize)
++    {
++        const float2 w = gm_twiddles[k];
++        sm_tw[k]       = float2(w.x, twSign * w.y);
++    }
++
++    // Load. Consecutive threads walk along a line when its elements are
++    // contiguous, and across lines otherwise, so global accesses coalesce.
++    const bool loadAlongLine = (pass.inElementStride == 1);
++    const int  numIn         = (pass.mode == ComplexToReal) ? (n / 2 + 1) : n;
++    for (int e = tid; e < numLines * numIn; e += tgSize)
++    {
++        const int line = loadAlongLine ? e / numIn : e % numLines;
++        const int idx  = loadAlongLine ? e % numIn : e / numLines;
++        const int l    = firstLine + line;
++        const int base = (l / pass.lineCount1) * pass.inStride0 + (l % pass.lineCount1) * pass.inStride1;
++        const int at   = base + idx * pass.inElementStride;
++        if (pass.mode == RealToComplex)
++        {
++            sm_a[line * n + idx] = float2(gm_in[at], 0.0F);
++        }
++        else
++        {
++            const float2 v       = float2(gm_in[2 * at], gm_in[2 * at + 1]);
++            sm_a[line * n + idx] = v;
++            if (pass.mode == ComplexToReal && idx > 0 && (n - idx) > idx)
++            {
++                // Hermitian symmetry gives the other half of the line.
++                sm_a[line * n + (n - idx)] = float2(v.x, -v.y);
++            }
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    threadgroup float2* src = sm_a;
++    threadgroup float2* dst = sm_b;
++
++    if (pass.numRadices == 0)
++    {
++        // Direct DFT, for line lengths with a large prime factor.
++        for (int e = tid; e < numElems; e += tgSize)
++        {
++            const int line = e / n;
++            const int k    = e % n;
++            float2    acc  = float2(0.0F);
++            int       twIndex = 0;
++            for (int j = 0; j < n; j++)
++            {
++                acc += cmul(src[line * n + j], sm_tw[twIndex]);
++                twIndex += k;
++                if (twIndex >= n)
++                {
++                    twIndex -= n;
++                }
++            }
++            dst[e] = acc;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        threadgroup float2* t = src;
++        src                   = dst;
++        dst                   = t;
++    }
++    else
++    {
++        // Stockham autosort: after the stage with radix R, Ns (the product of
++        // the radices done so far) has grown by R; the output is in natural order.
++        int Ns = 1;
++        for (int s = 0; s < pass.numRadices; s++)
++        {
++            const int  R       = pass.radices[s];
++            const bool inverse = pass.inverse != 0;
++            switch (R)
++            {
++                case 2: stockhamStage<2>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 3: stockhamStage<3>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 4: stockhamStage<4>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 5: stockhamStage<5>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 7: stockhamStage<7>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                case 11: stockhamStage<11>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++                default: stockhamStage<13>(src, dst, sm_tw, n, Ns, numLines, inverse, tid, tgSize); break;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            threadgroup float2* t = src;
++            src                   = dst;
++            dst                   = t;
++            Ns *= R;
++        }
++    }
++
++    // Store
++    const bool storeAlongLine = (pass.outElementStride == 1);
++    const int  numOut         = (pass.mode == RealToComplex) ? (n / 2 + 1) : n;
++    for (int e = tid; e < numLines * numOut; e += tgSize)
++    {
++        const int line = storeAlongLine ? e / numOut : e % numLines;
++        const int idx  = storeAlongLine ? e % numOut : e / numLines;
++        const int l    = firstLine + line;
++        const int base = (l / pass.lineCount1) * pass.outStride0 + (l % pass.lineCount1) * pass.outStride1;
++        const int at   = base + idx * pass.outElementStride;
++        const float2 v = src[line * n + idx];
++        if (pass.mode == ComplexToReal)
++        {
++            gm_out[at] = v.x;
++        }
++        else
++        {
++            gm_out[2 * at]     = v.x;
++            gm_out[2 * at + 1] = v.y;
++        }
++    }
++}
+diff --git a/src/gromacs/fft/tests/fft.cpp b/src/gromacs/fft/tests/fft.cpp
+index 0d937fb..b90d1be 100644
+--- a/src/gromacs/fft/tests/fft.cpp
++++ b/src/gromacs/fft/tests/fft.cpp
+@@ -499,6 +499,8 @@ TEST_P(ParameterizedFFTTest3D, RunsOnDevices)
+ #        else
+         const FftBackend backend = FftBackend::Ocl;
+ #        endif
++#    elif GMX_GPU_METAL
++        const FftBackend backend = FftBackend::Metal;
+ #    elif GMX_GPU_SYCL
+ #        if GMX_GPU_FFT_MKL
+         const FftBackend backend = FftBackend::SyclMkl;

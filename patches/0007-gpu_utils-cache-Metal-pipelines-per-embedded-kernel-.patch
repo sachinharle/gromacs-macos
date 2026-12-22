@@ -1,0 +1,143 @@
+From 23c8450ad79d608bb32108cbecee77ecb984f181 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:47:38 +0530
+Subject: [PATCH 7/9] gpu_utils: cache Metal pipelines per embedded kernel
+ source
+
+Add gmx::metal::KernelLibrary: one instance per embedded MSL source,
+which compiles the library on first use and caches pipeline states by
+kernel name, function-constant values and threadgroup size, under a
+mutex. The GPU update and bonded modules use it, so they need no
+per-object kernel setup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/CMakeLists.txt |  1 +
+ src/gromacs/gpu_utils/metalutils.cpp | 50 ++++++++++++++++++++++++++++
+ src/gromacs/gpu_utils/metalutils.h   | 37 ++++++++++++++++++++
+ 3 files changed, 88 insertions(+)
+ create mode 100644 src/gromacs/gpu_utils/metalutils.cpp
+
+diff --git a/src/gromacs/gpu_utils/CMakeLists.txt b/src/gromacs/gpu_utils/CMakeLists.txt
+index 058aef8..5b6009c 100644
+--- a/src/gromacs/gpu_utils/CMakeLists.txt
++++ b/src/gromacs/gpu_utils/CMakeLists.txt
+@@ -87,6 +87,7 @@ elseif(GMX_GPU_METAL)
+         device_stream_metal.cpp
+         gpu_utils_impl.cpp
+         metal_runtime.mm
++        metalutils.cpp
+         pmalloc.cpp
+         )
+ elseif(GMX_GPU_SYCL)
+diff --git a/src/gromacs/gpu_utils/metalutils.cpp b/src/gromacs/gpu_utils/metalutils.cpp
+new file mode 100644
+index 0000000..7687662
+--- /dev/null
++++ b/src/gromacs/gpu_utils/metalutils.cpp
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Implements gmx::metal::KernelLibrary.
++ *
++ *  \ingroup module_gpu_utils
++ */
++#include "gmxpre.h"
++
++#include "metalutils.h"
++
++#include <string>
++#include <vector>
++
++namespace gmx
++{
++namespace metal
++{
++
++void* KernelLibrary::pipeline(const char* name, std::initializer_list<FunctionConstant> constants, int threadsPerGroup)
++{
++    std::string key = name;
++    for (const auto& c : constants)
++    {
++        key += ' ' + std::to_string(c.index) + '=' + std::to_string(c.value);
++    }
++    key += " t" + std::to_string(threadsPerGroup);
++
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto                        it = pipelines_.find(key);
++    if (it != pipelines_.end())
++    {
++        return it->second;
++    }
++    if (!library_)
++    {
++        library_ = compileLibrary(source_);
++    }
++    const std::vector<FunctionConstant> values(constants);
++    void*                               pso =
++            makePipeline(library_, name, values.data(), static_cast<int>(values.size()), 32, threadsPerGroup);
++    pipelines_.emplace(key, pso);
++    return pso;
++}
++
++} // namespace metal
++} // namespace gmx
+diff --git a/src/gromacs/gpu_utils/metalutils.h b/src/gromacs/gpu_utils/metalutils.h
+index 442dc93..bd7c41a 100644
+--- a/src/gromacs/gpu_utils/metalutils.h
++++ b/src/gromacs/gpu_utils/metalutils.h
+@@ -12,6 +12,10 @@
+ #ifndef GMX_GPU_UTILS_METALUTILS_H
+ #define GMX_GPU_UTILS_METALUTILS_H
+ 
++#include <initializer_list>
++#include <map>
++#include <mutex>
++#include <string>
+ #include <vector>
+ 
+ #include "gromacs/gpu_utils/device_stream.h"
+@@ -42,6 +46,39 @@ KernelArg toKernelArg(const TypedMetalBuffer<T>* buffer)
+ } // namespace metal
+ } // namespace gmx
+ 
++namespace gmx
++{
++namespace metal
++{
++
++/*! \brief Kernels compiled on first use from Metal source embedded in libgromacs.
++ *
++ * Use one static instance per source. The library is compiled the first time
++ * a pipeline is requested, and pipelines are cached by kernel name and
++ * function-constant values. Both live until the process exits. Thread-safe.
++ */
++class KernelLibrary
++{
++public:
++    explicit KernelLibrary(const char* source) : source_(source) {}
++
++    /*! \brief Returns the pipeline of kernel \p name specialized with \p constants.
++     *
++     * Throws if the kernel cannot run \p threadsPerGroup threads per
++     * threadgroup on 32-wide SIMD-groups.
++     */
++    void* pipeline(const char* name, std::initializer_list<FunctionConstant> constants, int threadsPerGroup);
++
++private:
++    const char*                  source_;
++    void*                        library_ = nullptr;
++    std::mutex                   mutex_;
++    std::map<std::string, void*> pipelines_;
++};
++
++} // namespace metal
++} // namespace gmx
++
+ /*! \brief Collects kernel arguments, in the style of the other GPU backends.
+  *
+  * \p params (a plain struct) is passed as inline bytes at [[buffer(0)]];

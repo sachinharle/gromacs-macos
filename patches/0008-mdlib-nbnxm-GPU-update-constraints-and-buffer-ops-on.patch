@@ -1,0 +1,1185 @@
+From 99e209a5de98b7ebe115573d232626df9032ef7c Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:47:38 +0530
+Subject: [PATCH 8/9] mdlib, nbnxm: GPU update, constraints and buffer ops on
+ Metal
+
+Implement the backend launch functions of the GPU update path in
+update_gpu_internal_metal.cpp, with the kernels in
+update_metal_kernels.metal:
+
+- leap-frog integration, with T-coupling groups and Parrinello-Rahman
+  velocity scaling (diagonal, the only case the shared code
+  uses) as function constants;
+- coordinate scaling for pressure coupling;
+- LINCS (port of the CUDA kernel, coupled constraints in a threadgroup
+  of 256 threads) and SETTLE, both with the virial;
+- the GPU force reduction.
+
+Add the nbnxm x-to-xq buffer-op kernel, so coordinates stay on the GPU,
+and enable the BufferOps and Update capabilities for Metal. mdrun
+then keeps the state on the GPU between search steps with -update gpu.
+
+The shared host code (leapfrog_gpu.cpp, lincs_gpu.cpp, settle_gpu.cpp,
+update_constrain_gpu_impl.cpp, gpuforcereduction_impl.cpp) is used as is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/capabilities.h          |   4 +-
+ src/gromacs/mdlib/CMakeLists.txt              |  16 +-
+ src/gromacs/mdlib/leapfrog_gpu.h              |   3 +
+ .../mdlib/update_gpu_internal_metal.cpp       | 278 ++++++++
+ src/gromacs/mdlib/update_metal_kernels.metal  | 641 ++++++++++++++++++
+ src/gromacs/nbnxm/metal/nbnxm_metal.cpp       |  54 +-
+ .../nbnxm/metal/nbnxm_metal_kernels.metal     |  38 ++
+ src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp    |   4 +-
+ 8 files changed, 1026 insertions(+), 12 deletions(-)
+ create mode 100644 src/gromacs/mdlib/update_gpu_internal_metal.cpp
+ create mode 100644 src/gromacs/mdlib/update_metal_kernels.metal
+
+diff --git a/src/gromacs/gpu_utils/capabilities.h b/src/gromacs/gpu_utils/capabilities.h
+index 09b3dd0..1f5eb00 100644
+--- a/src/gromacs/gpu_utils/capabilities.h
++++ b/src/gromacs/gpu_utils/capabilities.h
+@@ -59,7 +59,7 @@ struct GpuConfigurationCapabilities
+     //! Whether this configuration supports running NB free energy kernels on the device
+     static constexpr bool NonbondedFE = Nonbonded && GMX_GPU_CUDA;
+     //! Whether this configuration supports running buffer operation kernels on the device
+-    static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
++    static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL;
+     //! Whether this configuration supports running PME kernels on the device
+     static constexpr bool Pme = GMX_GPU;
+     //! Whether this configuration supports querying device stream for completion of all submitted tasks
+@@ -82,7 +82,7 @@ struct GpuConfigurationCapabilities
+     //! Whether this configuration supports running bonded kernels on the device
+     static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
+     //! Whether this configuration supports running update+LINCS+SETTLE kernels on the device
+-    static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
++    static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL;
+     //! Whether this configuration supports running the direct GPU communication path with thread-MPI
+     static constexpr bool ThreadMpiDirectComm = GMX_GPU_CUDA || GMX_GPU_HIP;
+     //! Whether this configuration supports running the direct GPU communication path with library-MPI
+diff --git a/src/gromacs/mdlib/CMakeLists.txt b/src/gromacs/mdlib/CMakeLists.txt
+index 68e22f7..076c6f4 100644
+--- a/src/gromacs/mdlib/CMakeLists.txt
++++ b/src/gromacs/mdlib/CMakeLists.txt
+@@ -53,7 +53,8 @@ list(REMOVE_ITEM MDLIB_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/update_constrain_gpu_impl.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/update_constrain_gpu_impl_stubs.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/update_constrain_gpu_internal_sycl.cpp
+-    ${CMAKE_CURRENT_SOURCE_DIR}/update_constrain_gpu_internal_hip.cpp)
++    ${CMAKE_CURRENT_SOURCE_DIR}/update_constrain_gpu_internal_hip.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/update_gpu_internal_metal.cpp)
+ set(MDLIB_SOURCES ${MDLIB_SOURCES} PARENT_SCOPE)
+ 
+ if(GMX_GPU_CUDA)
+@@ -135,6 +136,19 @@ elseif(GMX_GPU_SYCL)
+         update_constrain_gpu_impl.cpp
+         update_constrain_gpu_internal_sycl.cpp
+     )
++elseif(GMX_GPU_METAL)
++    gmx_add_libgromacs_sources(
++        gpuforcereduction_impl.cpp
++        leapfrog_gpu.cpp
++        lincs_gpu.cpp
++        settle_gpu.cpp
++        update_constrain_gpu_impl.cpp
++        update_gpu_internal_metal.cpp
++    )
++    # The kernels are compiled at run time from source embedded in libgromacs.
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/update_metal_kernels.metal
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/update_metal_kernels_source.h
++                           c_updateMetalKernelSource)
+ else()
+     gmx_add_libgromacs_sources(
+         gpuforcereduction_impl_stubs.cpp
+diff --git a/src/gromacs/mdlib/leapfrog_gpu.h b/src/gromacs/mdlib/leapfrog_gpu.h
+index b1fb412..c23250d 100644
+--- a/src/gromacs/mdlib/leapfrog_gpu.h
++++ b/src/gromacs/mdlib/leapfrog_gpu.h
+@@ -53,6 +53,9 @@
+ #if GMX_GPU_SYCL
+ #    include "gromacs/gpu_utils/gputraits_sycl.h"
+ #endif
++#if GMX_GPU_METAL
++#    include "gromacs/gpu_utils/gputraits_metal.h"
++#endif
+ 
+ #include <memory>
+ 
+diff --git a/src/gromacs/mdlib/update_gpu_internal_metal.cpp b/src/gromacs/mdlib/update_gpu_internal_metal.cpp
+new file mode 100644
+index 0000000..ab73ced
+--- /dev/null
++++ b/src/gromacs/mdlib/update_gpu_internal_metal.cpp
+@@ -0,0 +1,278 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Metal launchers for the GPU update kernels: leap-frog, coordinate
++ *  scaling, force reduction, LINCS and SETTLE.
++ *
++ *  These implement the backend functions declared in the *_internal.h
++ *  headers, as the CUDA, HIP and SYCL backends do in their own files. The
++ *  kernels are in update_metal_kernels.metal; the parameter structs below
++ *  must match the ones there.
++ *
++ *  \ingroup module_mdlib
++ */
++#include "gmxpre.h"
++
++#include "gromacs/gpu_utils/device_stream.h"
++#include "gromacs/gpu_utils/devicebuffer.h"
++#include "gromacs/gpu_utils/metalutils.h"
++#include "gromacs/mdlib/gpuforcereduction_impl_internal.h"
++#include "gromacs/mdlib/leapfrog_gpu_internal.h"
++#include "gromacs/mdlib/lincs_gpu.h"
++#include "gromacs/mdlib/lincs_gpu_internal.h"
++#include "gromacs/mdlib/settle_gpu_internal.h"
++#include "gromacs/mdlib/update_constrain_gpu_internal.h"
++#include "gromacs/pbcutil/pbc_aiuc.h"
++#include "gromacs/utility/gmxassert.h"
++#include "gromacs/math/functions.h"
++
++#include "update_metal_kernels_source.h" // generated: c_updateMetalKernelSource
++
++namespace gmx
++{
++
++namespace
++{
++
++metal::KernelLibrary& updateKernels()
++{
++    static metal::KernelLibrary s_library(c_updateMetalKernelSource);
++    return s_library;
++}
++
++//! Threads per threadgroup of the element-wise kernels
++constexpr int c_elementwiseThreads = 128;
++
++//! Threads per threadgroup of SETTLE (c_settleThreads in the kernel source)
++constexpr int c_settleThreads = 256;
++
++KernelLaunchConfig configFor1D(int numItems, int threadsPerGroup)
++{
++    KernelLaunchConfig config;
++    config.blockSize[0] = threadsPerGroup;
++    config.blockSize[1] = 1;
++    config.blockSize[2] = 1;
++    config.gridSize[0]  = divideRoundUp(numItems, threadsPerGroup);
++    config.gridSize[1]  = 1;
++    config.gridSize[2]  = 1;
++    return config;
++}
++
++struct LeapFrogParams
++{
++    int   numAtoms;
++    float dt;
++    float prVelocityScalingMatrixDiagonal[3];
++};
++
++struct ScaleCoordinatesParams
++{
++    int   numAtoms;
++    float xx, yy, zz, yx, zx, zy;
++};
++
++struct ForceReductionParams
++{
++    int numAtoms;
++    int atomStart;
++};
++
++struct LincsParams
++{
++    PbcAiuc pbcAiuc;
++    int     expansionOrder;
++    int     numIterations;
++    int     numConstraintsThreads;
++    float   invdt;
++};
++
++struct SettleParams
++{
++    PbcAiuc pbcAiuc;
++    int     numSettles;
++    float   invdt;
++    float   mO;
++    float   mH;
++    float   wh;
++    float   ra;
++    float   rb;
++    float   rc;
++    float   irc2;
++};
++
++static_assert(sizeof(PbcAiuc) == 9 * sizeof(float), "PbcAiuc must be 9 floats, as in the kernels");
++static_assert(sizeof(AtomPair) == 2 * sizeof(int), "AtomPair must be int2, as in the kernels");
++static_assert(sizeof(WaterMolecule) == 3 * sizeof(int), "WaterMolecule must be 3 ints, as in the kernels");
++
++} // namespace
++
++void launchLeapFrogKernel(const int                             numAtoms,
++                          DeviceBuffer<Float3>                  d_x,
++                          DeviceBuffer<Float3>                  d_x0,
++                          DeviceBuffer<Float3>                  d_v,
++                          const DeviceBuffer<Float3>            d_f,
++                          const DeviceBuffer<float>             d_inverseMasses,
++                          const float                           dt,
++                          const bool                            doTemperatureScaling,
++                          const int                             numTempScaleValues,
++                          const DeviceBuffer<unsigned short>    d_tempScaleGroups,
++                          const DeviceBuffer<float>             d_lambdas,
++                          const ParrinelloRahmanVelocityScaling parrinelloRahmanVelocityScaling,
++                          const Float3                          prVelocityScalingMatrixDiagonal,
++                          const DeviceStream&                   deviceStream)
++{
++    if (numAtoms == 0)
++    {
++        return;
++    }
++    GMX_RELEASE_ASSERT(parrinelloRahmanVelocityScaling != ParrinelloRahmanVelocityScaling::Anisotropic,
++                       "Anisotropic Parrinello-Rahman velocity scaling is not supported on the GPU");
++    const int tempScaling =
++            static_cast<int>(getTempScalingType(doTemperatureScaling, numTempScaleValues));
++    const bool prScaling = (parrinelloRahmanVelocityScaling == ParrinelloRahmanVelocityScaling::Diagonal);
++
++    void* kernel = updateKernels().pipeline(
++            "leapFrogKernel", { { 0, false, tempScaling }, { 1, true, int(prScaling) } }, c_elementwiseThreads);
++
++    LeapFrogParams params;
++    params.numAtoms = numAtoms;
++    params.dt       = dt;
++    for (int d = 0; d < 3; d++)
++    {
++        params.prVelocityScalingMatrixDiagonal[d] = prVelocityScalingMatrixDiagonal[d];
++    }
++    const KernelLaunchConfig config = configFor1D(numAtoms, c_elementwiseThreads);
++    const auto               args   = prepareGpuKernelArguments(
++            kernel, config, &params, &d_x, &d_x0, &d_v, &d_f, &d_inverseMasses, &d_lambdas, &d_tempScaleGroups);
++    launchGpuKernel(kernel, config, deviceStream, nullptr, "leapfrog_kernel", args);
++}
++
++void launchScaleCoordinatesKernel(const int            numAtoms,
++                                  DeviceBuffer<Float3> d_coordinates,
++                                  const ScalingMatrix& mu,
++                                  const DeviceStream&  deviceStream)
++{
++    if (numAtoms > 0)
++    {
++        void* kernel = updateKernels().pipeline("scaleCoordinatesKernel", {}, c_elementwiseThreads);
++        const ScaleCoordinatesParams params = { numAtoms, mu.xx, mu.yy, mu.zz, mu.yx, mu.zx, mu.zy };
++        const KernelLaunchConfig     config = configFor1D(numAtoms, c_elementwiseThreads);
++        const auto args = prepareGpuKernelArguments(kernel, config, &params, &d_coordinates);
++        launchGpuKernel(kernel, config, deviceStream, nullptr, "scaleCoordinates_kernel", args);
++    }
++    // As in the other backends: the caller expects the scaling to be done on return.
++    deviceStream.synchronize();
++}
++
++void launchForceReductionKernel(int                        numAtoms,
++                                int                        atomStart,
++                                bool                       addRvecForce,
++                                bool                       accumulate,
++                                const DeviceBuffer<Float3> d_nbnxmForceToAdd,
++                                const DeviceBuffer<Float3> d_rvecForceToAdd,
++                                DeviceBuffer<Float3>       d_baseForce,
++                                DeviceBuffer<int>          d_cell,
++                                const DeviceStream&        deviceStream,
++                                DeviceBuffer<uint64_t> /*d_forcesReadyNvshmemFlags*/,
++                                const uint64_t /*forcesReadyNvshmemFlagsCounter*/)
++{
++    if (numAtoms == 0)
++    {
++        return;
++    }
++    void* kernel = updateKernels().pipeline(
++            "reduceForcesKernel", { { 2, true, int(addRvecForce) }, { 3, true, int(accumulate) } }, c_elementwiseThreads);
++    const ForceReductionParams params = { numAtoms, atomStart };
++    const KernelLaunchConfig   config = configFor1D(numAtoms, c_elementwiseThreads);
++    const auto                 args   = prepareGpuKernelArguments(
++            kernel, config, &params, &d_nbnxmForceToAdd, &d_rvecForceToAdd, &d_baseForce, &d_cell);
++    launchGpuKernel(kernel, config, deviceStream, nullptr, "Force Reduction", args);
++}
++
++void launchLincsGpuKernel(LincsGpuKernelParameters*   kernelParams,
++                          const DeviceBuffer<Float3>& d_x,
++                          DeviceBuffer<Float3>        d_xp,
++                          const bool                  updateVelocities,
++                          DeviceBuffer<Float3>        d_v,
++                          const real                  invdt,
++                          const bool                  computeVirial,
++                          const DeviceStream&         deviceStream)
++{
++    if (kernelParams->numConstraintsThreads == 0)
++    {
++        return;
++    }
++    GMX_ASSERT(kernelParams->numConstraintsThreads % c_threadsPerBlock == 0,
++               "LINCS needs whole threadgroups of constraints");
++    void* kernel = updateKernels().pipeline(
++            "lincsKernel",
++            { { 4, true, int(updateVelocities) }, { 5, true, int(computeVirial) } },
++            c_threadsPerBlock);
++
++    LincsParams params;
++    params.pbcAiuc               = kernelParams->pbcAiuc;
++    params.expansionOrder        = kernelParams->expansionOrder;
++    params.numIterations         = kernelParams->numIterations;
++    params.numConstraintsThreads = kernelParams->numConstraintsThreads;
++    params.invdt                 = invdt;
++
++    const KernelLaunchConfig config = configFor1D(kernelParams->numConstraintsThreads, c_threadsPerBlock);
++    const auto               args   = prepareGpuKernelArguments(kernel,
++                                                    config,
++                                                    &params,
++                                                    &d_x,
++                                                    &d_xp,
++                                                    &d_v,
++                                                    &kernelParams->d_constraints,
++                                                    &kernelParams->d_constraintsTargetLengths,
++                                                    &kernelParams->d_coupledConstraintsCounts,
++                                                    &kernelParams->d_coupledConstraintsIndices,
++                                                    &kernelParams->d_massFactors,
++                                                    &kernelParams->d_matrixA,
++                                                    &kernelParams->d_inverseMasses,
++                                                    &kernelParams->d_virialScaled);
++    launchGpuKernel(kernel, config, deviceStream, nullptr, "lincs_kernel<updateVelocities, computeVirial>", args);
++}
++
++void launchSettleGpuKernel(const int                          numSettles,
++                           const DeviceBuffer<WaterMolecule>& d_atomIds,
++                           const SettleParameters&            settleParameters,
++                           const DeviceBuffer<Float3>&        d_x,
++                           DeviceBuffer<Float3>               d_xp,
++                           const bool                         updateVelocities,
++                           DeviceBuffer<Float3>               d_v,
++                           const real                         invdt,
++                           const bool                         computeVirial,
++                           DeviceBuffer<float>                d_virialScaled,
++                           const PbcAiuc&                     pbcAiuc,
++                           const DeviceStream&                deviceStream)
++{
++    if (numSettles == 0)
++    {
++        return;
++    }
++    void* kernel = updateKernels().pipeline(
++            "settleKernel", { { 4, true, int(updateVelocities) }, { 5, true, int(computeVirial) } }, c_settleThreads);
++
++    SettleParams params;
++    params.pbcAiuc    = pbcAiuc;
++    params.numSettles = numSettles;
++    params.invdt      = invdt;
++    params.mO         = settleParameters.mO;
++    params.mH         = settleParameters.mH;
++    params.wh         = settleParameters.wh;
++    params.ra         = settleParameters.ra;
++    params.rb         = settleParameters.rb;
++    params.rc         = settleParameters.rc;
++    params.irc2       = settleParameters.irc2;
++
++    const KernelLaunchConfig config = configFor1D(numSettles, c_settleThreads);
++    const auto               args   = prepareGpuKernelArguments(
++            kernel, config, &params, &d_atomIds, &d_x, &d_xp, &d_v, &d_virialScaled);
++    launchGpuKernel(kernel, config, deviceStream, nullptr, "settle_kernel<updateVelocities, computeVirial>", args);
++}
++
++} // namespace gmx
+diff --git a/src/gromacs/mdlib/update_metal_kernels.metal b/src/gromacs/mdlib/update_metal_kernels.metal
+new file mode 100644
+index 0000000..70297f6
+--- /dev/null
++++ b/src/gromacs/mdlib/update_metal_kernels.metal
+@@ -0,0 +1,641 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Metal kernels for the GPU update: leap-frog, coordinate scaling,
++ *  force reduction, LINCS and SETTLE.
++ *
++ *  Ports of the CUDA kernels in leapfrog_gpu_internal.cu,
++ *  update_constrain_gpu_internal.cu, gpuforcereduction_impl_internal.cu,
++ *  lincs_gpu_internal.cu and settle_gpu_internal.cu. The host side is in
++ *  *_internal_metal.cpp, whose parameter structs must match the ones here.
++ *  Each kernel takes its parameters as inline bytes at [[buffer(0)]].
++ *
++ *  \ingroup module_mdlib
++ */
++#include <metal_stdlib>
++using namespace metal;
++
++// Atomic add to one float of a device buffer.
++static inline void atomicAddFloat(device float* address, float value)
++{
++    atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(address), value, memory_order_relaxed);
++}
++
++static inline float3 loadFloat3(const device float* buffer, int index)
++{
++    return float3(buffer[3 * index], buffer[3 * index + 1], buffer[3 * index + 2]);
++}
++
++static inline void storeFloat3(device float* buffer, int index, float3 value)
++{
++    buffer[3 * index]     = value.x;
++    buffer[3 * index + 1] = value.y;
++    buffer[3 * index + 2] = value.z;
++}
++
++static inline void atomicAddFloat3(device float* buffer, int index, float3 value)
++{
++    atomicAddFloat(buffer + 3 * index, value.x);
++    atomicAddFloat(buffer + 3 * index + 1, value.y);
++    atomicAddFloat(buffer + 3 * index + 2, value.z);
++}
++
++// Same layout as PbcAiuc in pbcutil/pbc_aiuc.h.
++struct PbcAiuc
++{
++    float invBoxDiagZ;
++    float boxZX;
++    float boxZY;
++    float boxZZ;
++    float invBoxDiagY;
++    float boxYX;
++    float boxYY;
++    float invBoxDiagX;
++    float boxXX;
++};
++
++static inline float3 pbcDxAiuc(const PbcAiuc pbc, float3 r1, float3 r2)
++{
++    float3 dr = r1 - r2;
++
++    const float shz = rint(dr.z * pbc.invBoxDiagZ);
++    dr.x -= shz * pbc.boxZX;
++    dr.y -= shz * pbc.boxZY;
++    dr.z -= shz * pbc.boxZZ;
++
++    const float shy = rint(dr.y * pbc.invBoxDiagY);
++    dr.x -= shy * pbc.boxYX;
++    dr.y -= shy * pbc.boxYY;
++
++    const float shx = rint(dr.x * pbc.invBoxDiagX);
++    dr.x -= shx * pbc.boxXX;
++
++    return dr;
++}
++
++/* Sums the six virial components over the threadgroup and adds them to
++ * gm_virialScaled (one atomic add per component per threadgroup). */
++static inline void reduceVirial(thread float (&virial)[6],
++                                threadgroup float (*sm_virial)[32],
++                                device float* gm_virialScaled,
++                                uint          tid,
++                                uint          simdLane,
++                                uint          simdGroup,
++                                uint          numSimdGroups)
++{
++    for (int d = 0; d < 6; d++)
++    {
++        const float sum = simd_sum(virial[d]);
++        if (simdLane == 0)
++        {
++            sm_virial[d][simdGroup] = sum;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid < 6)
++    {
++        float sum = 0.0F;
++        for (uint g = 0; g < numSimdGroups; g++)
++        {
++            sum += sm_virial[tid][g];
++        }
++        atomicAddFloat(gm_virialScaled + tid, sum);
++    }
++}
++
++/* ------------------------------------------------------------------------- */
++/* Leap-frog                                                                 */
++/* ------------------------------------------------------------------------- */
++
++// 0: no temperature scaling, 1: one group, 2: several groups
++constant int  c_numTempScaleValues [[function_constant(0)]];
++constant bool c_prVelocityScaling [[function_constant(1)]];
++
++struct LeapFrogParams
++{
++    int   numAtoms;
++    float dt;
++    float prVelocityScalingMatrixDiagonal[3];
++};
++
++kernel void leapFrogKernel(constant LeapFrogParams& p [[buffer(0)]],
++                           device float*            gm_x [[buffer(1)]],
++                           device float*            gm_x0 [[buffer(2)]],
++                           device float*            gm_v [[buffer(3)]],
++                           const device float*      gm_f [[buffer(4)]],
++                           const device float*      gm_inverseMasses [[buffer(5)]],
++                           const device float*      gm_lambdas [[buffer(6)]],
++                           const device ushort*     gm_tempScaleGroups [[buffer(7)]],
++                           uint                     threadIndex [[thread_position_in_grid]])
++{
++    const int i = int(threadIndex);
++    if (i >= p.numAtoms)
++    {
++        return;
++    }
++    float3       x    = loadFloat3(gm_x, i);
++    float3       v    = loadFloat3(gm_v, i);
++    const float3 f    = loadFloat3(gm_f, i);
++    const float  imdt = gm_inverseMasses[i] * p.dt;
++
++    storeFloat3(gm_x0, i, x);
++
++    if (c_numTempScaleValues != 0 || c_prVelocityScaling)
++    {
++        float3 vp = v;
++        if (c_numTempScaleValues == 1)
++        {
++            vp *= gm_lambdas[0];
++        }
++        else if (c_numTempScaleValues == 2)
++        {
++            vp *= gm_lambdas[gm_tempScaleGroups[i]];
++        }
++        if (c_prVelocityScaling)
++        {
++            vp.x -= p.prVelocityScalingMatrixDiagonal[0] * v.x;
++            vp.y -= p.prVelocityScalingMatrixDiagonal[1] * v.y;
++            vp.z -= p.prVelocityScalingMatrixDiagonal[2] * v.z;
++        }
++        v = vp;
++    }
++
++    v += f * imdt;
++    x += v * p.dt;
++    storeFloat3(gm_v, i, v);
++    storeFloat3(gm_x, i, x);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Coordinate scaling (pressure coupling)                                    */
++/* ------------------------------------------------------------------------- */
++
++struct ScaleCoordinatesParams
++{
++    int   numAtoms;
++    float xx, yy, zz, yx, zx, zy;
++};
++
++kernel void scaleCoordinatesKernel(constant ScaleCoordinatesParams& p [[buffer(0)]],
++                                   device float*                    gm_x [[buffer(1)]],
++                                   uint threadIndex [[thread_position_in_grid]])
++{
++    const int i = int(threadIndex);
++    if (i >= p.numAtoms)
++    {
++        return;
++    }
++    float3 x = loadFloat3(gm_x, i);
++    x.x      = p.xx * x.x + p.yx * x.y + p.zx * x.z;
++    x.y      = p.yy * x.y + p.zy * x.z;
++    x.z      = p.zz * x.z;
++    storeFloat3(gm_x, i, x);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Force reduction                                                           */
++/* ------------------------------------------------------------------------- */
++
++constant bool c_addRvecForce [[function_constant(2)]];
++constant bool c_accumulateForce [[function_constant(3)]];
++
++struct ForceReductionParams
++{
++    int numAtoms;
++    int atomStart;
++};
++
++kernel void reduceForcesKernel(constant ForceReductionParams& p [[buffer(0)]],
++                               const device float*            gm_nbnxmForce [[buffer(1)]],
++                               const device float*            gm_rvecForceToAdd [[buffer(2)]],
++                               device float*                  gm_fTotal [[buffer(3)]],
++                               const device int*              gm_cell [[buffer(4)]],
++                               uint threadIndex [[thread_position_in_grid]])
++{
++    const int i = int(threadIndex);
++    if (i >= p.numAtoms)
++    {
++        return;
++    }
++    const int a = p.atomStart + i;
++    float3    f = loadFloat3(gm_nbnxmForce, gm_cell[i]);
++    if (c_accumulateForce)
++    {
++        f += loadFloat3(gm_fTotal, a);
++    }
++    if (c_addRvecForce)
++    {
++        f += loadFloat3(gm_rvecForceToAdd, a);
++    }
++    storeFloat3(gm_fTotal, a, f);
++}
++
++/* ------------------------------------------------------------------------- */
++/* LINCS                                                                     */
++/* ------------------------------------------------------------------------- */
++
++constant bool c_updateVelocities [[function_constant(4)]];
++constant bool c_computeVirial [[function_constant(5)]];
++
++// Threads per threadgroup of the LINCS kernel: c_threadsPerBlock in lincs_gpu_internal.h.
++constant constexpr int c_lincsThreads = 256;
++
++struct LincsParams
++{
++    PbcAiuc pbcAiuc;
++    int     expansionOrder;
++    int     numIterations;
++    int     numConstraintsThreads;
++    float   invdt;
++};
++
++/* One thread per constraint. The host groups coupled constraints into the
++ * same threadgroup, so coupling indices refer to threadgroup memory. */
++kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
++                        const device float*   gm_x [[buffer(1)]],
++                        device float*         gm_xp [[buffer(2)]],
++                        device float*         gm_v [[buffer(3)]],
++                        const device int2*    gm_constraints [[buffer(4)]],
++                        const device float*   gm_constraintsTargetLengths [[buffer(5)]],
++                        const device int*     gm_coupledConstraintsCounts [[buffer(6)]],
++                        const device int*     gm_coupledConstraintsIndices [[buffer(7)]],
++                        const device float*   gm_massFactors [[buffer(8)]],
++                        device float*         gm_matrixA [[buffer(9)]],
++                        const device float*   gm_inverseMasses [[buffer(10)]],
++                        device float*         gm_virialScaled [[buffer(11)]],
++                        uint                  threadIndex [[thread_position_in_grid]],
++                        uint                  tid [[thread_position_in_threadgroup]],
++                        uint                  simdLane [[thread_index_in_simdgroup]],
++                        uint                  simdGroup [[simdgroup_index_in_threadgroup]])
++{
++    threadgroup float3 sm_r[c_lincsThreads];
++    threadgroup float  sm_rhs[2 * c_lincsThreads];
++    threadgroup float  sm_virial[6][32];
++
++    const PbcAiuc pbc                   = p.pbcAiuc;
++    const int     numConstraintsThreads = p.numConstraintsThreads;
++    const int     c                     = int(threadIndex);
++
++    const int2 pair = gm_constraints[c];
++    const int  i    = pair.x;
++    const int  j    = pair.y;
++
++    // i == -1 marks a dummy constraint padding the threadgroup.
++    const bool isDummyThread = (i == -1);
++
++    float  targetLength    = 0.0F;
++    float  inverseMassi    = 0.0F;
++    float  inverseMassj    = 0.0F;
++    float  sqrtReducedMass = 0.0F;
++    float3 xi              = float3(0.0F);
++    float3 xj              = float3(0.0F);
++    float3 rc              = float3(0.0F);
++
++    if (!isDummyThread)
++    {
++        targetLength    = gm_constraintsTargetLengths[c];
++        inverseMassi    = gm_inverseMasses[i];
++        inverseMassj    = gm_inverseMasses[j];
++        sqrtReducedMass = rsqrt(inverseMassi + inverseMassj);
++
++        xi = loadFloat3(gm_x, i);
++        xj = loadFloat3(gm_x, j);
++
++        const float3 dx = pbcDxAiuc(pbc, xi, xj);
++        rc              = rsqrt(dot(dx, dx)) * dx;
++    }
++
++    sm_r[tid] = rc;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // Constraint coupling matrix, non-zero elements only.
++    const int coupledConstraintsCount = gm_coupledConstraintsCounts[c];
++    for (int n = 0; n < coupledConstraintsCount; n++)
++    {
++        const int index   = n * numConstraintsThreads + c;
++        const int c1      = gm_coupledConstraintsIndices[index];
++        gm_matrixA[index] = gm_massFactors[index] * dot(rc, sm_r[c1]);
++    }
++
++    if (!isDummyThread)
++    {
++        xi = loadFloat3(gm_xp, i);
++        xj = loadFloat3(gm_xp, j);
++    }
++
++    float3 dx  = pbcDxAiuc(pbc, xi, xj);
++    float  sol = sqrtReducedMass * (dot(rc, dx) - targetLength);
++
++    // Expansion of the inverse of the coupling matrix.
++    sm_rhs[tid] = sol;
++    for (int rec = 0; rec < p.expansionOrder; rec++)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        float mvb = 0.0F;
++        for (int n = 0; n < coupledConstraintsCount; n++)
++        {
++            const int index = n * numConstraintsThreads + c;
++            const int c1    = gm_coupledConstraintsIndices[index];
++            mvb += gm_matrixA[index] * sm_rhs[c1 + c_lincsThreads * (rec % 2)];
++        }
++        sm_rhs[tid + c_lincsThreads * ((rec + 1) % 2)] = mvb;
++        sol += mvb;
++    }
++
++    float lagrangeScaled = sqrtReducedMass * sol;
++
++    if (!isDummyThread)
++    {
++        const float3 tmp = rc * lagrangeScaled;
++        atomicAddFloat3(gm_xp, i, -tmp * inverseMassi);
++        atomicAddFloat3(gm_xp, j, tmp * inverseMassj);
++    }
++
++    // Correction for centripetal effects (rotational lengthening).
++    for (int iter = 0; iter < p.numIterations; iter++)
++    {
++        // The atomics above made the updated xp visible across the threadgroup.
++        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
++
++        if (!isDummyThread)
++        {
++            xi = loadFloat3(gm_xp, i);
++            xj = loadFloat3(gm_xp, j);
++        }
++
++        const float3 dx2   = pbcDxAiuc(pbc, xi, xj);
++        const float  len2  = targetLength * targetLength;
++        const float  dlen2 = 2.0F * len2 - dot(dx2, dx2);
++
++        float proj;
++        if (dlen2 > 0.0F)
++        {
++            proj = sqrtReducedMass * (targetLength - dlen2 * rsqrt(dlen2));
++        }
++        else
++        {
++            proj = sqrtReducedMass * targetLength;
++        }
++
++        sm_rhs[tid]  = proj;
++        float solIter = proj;
++
++        for (int rec = 0; rec < p.expansionOrder; rec++)
++        {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            float mvb = 0.0F;
++            for (int n = 0; n < coupledConstraintsCount; n++)
++            {
++                const int index = n * numConstraintsThreads + c;
++                const int c1    = gm_coupledConstraintsIndices[index];
++                mvb += gm_matrixA[index] * sm_rhs[c1 + c_lincsThreads * (rec % 2)];
++            }
++            sm_rhs[tid + c_lincsThreads * ((rec + 1) % 2)] = mvb;
++            solIter += mvb;
++        }
++
++        const float sqrtmuSol = sqrtReducedMass * solIter;
++        lagrangeScaled += sqrtmuSol;
++
++        if (!isDummyThread)
++        {
++            const float3 tmp = rc * sqrtmuSol;
++            atomicAddFloat3(gm_xp, i, -tmp * inverseMassi);
++            atomicAddFloat3(gm_xp, j, tmp * inverseMassj);
++        }
++    }
++
++    if (c_updateVelocities && !isDummyThread)
++    {
++        const float3 tmp = rc * p.invdt * lagrangeScaled;
++        atomicAddFloat3(gm_v, i, -tmp * inverseMassi);
++        atomicAddFloat3(gm_v, j, tmp * inverseMassj);
++    }
++
++    if (c_computeVirial)
++    {
++        // Dummy threads contribute zero (targetLength and rc are zero).
++        const float mult      = targetLength * lagrangeScaled;
++        float       virial[6] = { mult * rc.x * rc.x, mult * rc.x * rc.y, mult * rc.x * rc.z,
++                            mult * rc.y * rc.y, mult * rc.y * rc.z, mult * rc.z * rc.z };
++        reduceVirial(virial, sm_virial, gm_virialScaled, tid, simdLane, simdGroup, c_lincsThreads / 32);
++    }
++}
++
++/* ------------------------------------------------------------------------- */
++/* SETTLE                                                                    */
++/* ------------------------------------------------------------------------- */
++
++constant constexpr int c_settleThreads = 256;
++
++struct SettleParams
++{
++    PbcAiuc pbcAiuc;
++    int     numSettles;
++    float   invdt;
++    float   mO;
++    float   mH;
++    float   wh;
++    float   ra;
++    float   rb;
++    float   rc;
++    float   irc2;
++};
++
++kernel void settleKernel(constant SettleParams& p [[buffer(0)]],
++                         const device int*      gm_settles [[buffer(1)]],
++                         const device float*    gm_x [[buffer(2)]],
++                         device float*          gm_xprime [[buffer(3)]],
++                         device float*          gm_v [[buffer(4)]],
++                         device float*          gm_virialScaled [[buffer(5)]],
++                         uint                   threadIndex [[thread_position_in_grid]],
++                         uint                   tid [[thread_position_in_threadgroup]],
++                         uint                   simdLane [[thread_index_in_simdgroup]],
++                         uint                   simdGroup [[simdgroup_index_in_threadgroup]])
++{
++    /* Reference for the SETTLE algorithm:
++     * S. Miyamoto et al., J. Comp. Chem., 13, 952 (1992).
++     * This follows the GROMACS GPU implementation, which uses the oxygen
++     * as reference instead of the centre of mass. */
++    threadgroup float sm_virial[6][32];
++
++    constexpr float almost_zero = 1e-12F;
++    const PbcAiuc   pbc         = p.pbcAiuc;
++
++    float virial[6] = { 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F };
++
++    const int s = int(threadIndex);
++    if (s < p.numSettles)
++    {
++        const int ow1 = gm_settles[3 * s];
++        const int hw2 = gm_settles[3 * s + 1];
++        const int hw3 = gm_settles[3 * s + 2];
++
++        const float3 x_ow1 = loadFloat3(gm_x, ow1);
++        const float3 x_hw2 = loadFloat3(gm_x, hw2);
++        const float3 x_hw3 = loadFloat3(gm_x, hw3);
++
++        const float3 xprime_ow1 = loadFloat3(gm_xprime, ow1);
++        const float3 xprime_hw2 = loadFloat3(gm_xprime, hw2);
++        const float3 xprime_hw3 = loadFloat3(gm_xprime, hw3);
++
++        const float3 dist21 = pbcDxAiuc(pbc, x_hw2, x_ow1);
++        const float3 dist31 = pbcDxAiuc(pbc, x_hw3, x_ow1);
++        const float3 doh2   = pbcDxAiuc(pbc, xprime_hw2, xprime_ow1);
++        const float3 doh3   = pbcDxAiuc(pbc, xprime_hw3, xprime_ow1);
++
++        const float3 a1 = (-doh2 - doh3) * p.wh;
++        const float3 b1 = doh2 + a1;
++        const float3 c1 = doh3 + a1;
++
++        const float xakszd = dist21.y * dist31.z - dist21.z * dist31.y;
++        const float yakszd = dist21.z * dist31.x - dist21.x * dist31.z;
++        const float zakszd = dist21.x * dist31.y - dist21.y * dist31.x;
++
++        const float xaksxd = a1.y * zakszd - a1.z * yakszd;
++        const float yaksxd = a1.z * xakszd - a1.x * zakszd;
++        const float zaksxd = a1.x * yakszd - a1.y * xakszd;
++
++        const float xaksyd = yakszd * zaksxd - zakszd * yaksxd;
++        const float yaksyd = zakszd * xaksxd - xakszd * zaksxd;
++        const float zaksyd = xakszd * yaksxd - yakszd * xaksxd;
++
++        const float axlng = rsqrt(xaksxd * xaksxd + yaksxd * yaksxd + zaksxd * zaksxd);
++        const float aylng = rsqrt(xaksyd * xaksyd + yaksyd * yaksyd + zaksyd * zaksyd);
++        const float azlng = rsqrt(xakszd * xakszd + yakszd * yakszd + zakszd * zakszd);
++
++        float3 trns1, trns2, trns3;
++
++        trns1.x = xaksxd * axlng;
++        trns2.x = yaksxd * axlng;
++        trns3.x = zaksxd * axlng;
++
++        trns1.y = xaksyd * aylng;
++        trns2.y = yaksyd * aylng;
++        trns3.y = zaksyd * aylng;
++
++        trns1.z = xakszd * azlng;
++        trns2.z = yakszd * azlng;
++        trns3.z = zakszd * azlng;
++
++        float2 b0d, c0d;
++
++        b0d.x = trns1.x * dist21.x + trns2.x * dist21.y + trns3.x * dist21.z;
++        b0d.y = trns1.y * dist21.x + trns2.y * dist21.y + trns3.y * dist21.z;
++
++        c0d.x = trns1.x * dist31.x + trns2.x * dist31.y + trns3.x * dist31.z;
++        c0d.y = trns1.y * dist31.x + trns2.y * dist31.y + trns3.y * dist31.z;
++
++        float3 b1d, c1d;
++
++        const float a1d_z = trns1.z * a1.x + trns2.z * a1.y + trns3.z * a1.z;
++
++        b1d.x = trns1.x * b1.x + trns2.x * b1.y + trns3.x * b1.z;
++        b1d.y = trns1.y * b1.x + trns2.y * b1.y + trns3.y * b1.z;
++        b1d.z = trns1.z * b1.x + trns2.z * b1.y + trns3.z * b1.z;
++
++        c1d.x = trns1.x * c1.x + trns2.x * c1.y + trns3.x * c1.z;
++        c1d.y = trns1.y * c1.x + trns2.y * c1.y + trns3.y * c1.z;
++        c1d.z = trns1.z * c1.x + trns2.z * c1.y + trns3.z * c1.z;
++
++        const float sinphi = a1d_z * rsqrt(p.ra * p.ra);
++        float       tmp2   = 1.0F - sinphi * sinphi;
++
++        if (almost_zero > tmp2)
++        {
++            tmp2 = almost_zero;
++        }
++
++        const float tmp    = rsqrt(tmp2);
++        const float cosphi = tmp2 * tmp;
++        const float sinpsi = (b1d.z - c1d.z) * p.irc2 * tmp;
++        tmp2               = 1.0F - sinpsi * sinpsi;
++
++        const float cospsi = tmp2 * rsqrt(tmp2);
++
++        const float a2d_y = p.ra * cosphi;
++        const float b2d_x = -p.rc * cospsi;
++        const float t1    = -p.rb * cosphi;
++        const float t2    = p.rc * sinpsi * sinphi;
++        const float b2d_y = t1 - t2;
++        const float c2d_y = t1 + t2;
++
++        // Step 3: alpha, beta, gamma
++        const float alpha  = b2d_x * (b0d.x - c0d.x) + b0d.y * b2d_y + c0d.y * c2d_y;
++        const float beta   = b2d_x * (c0d.y - b0d.y) + b0d.x * b2d_y + c0d.x * c2d_y;
++        const float gamma  = b0d.x * b1d.y - b1d.x * b0d.y + c0d.x * c1d.y - c1d.x * c0d.y;
++        const float al2be2 = alpha * alpha + beta * beta;
++        tmp2               = (al2be2 - gamma * gamma);
++        const float sinthe = (alpha * gamma - beta * tmp2 * rsqrt(tmp2)) * rsqrt(al2be2 * al2be2);
++
++        // Step 4: A3'
++        tmp2               = 1.0F - sinthe * sinthe;
++        const float costhe = tmp2 * rsqrt(tmp2);
++
++        float3 a3d, b3d, c3d;
++
++        a3d.x = -a2d_y * sinthe;
++        a3d.y = a2d_y * costhe;
++        a3d.z = a1d_z;
++        b3d.x = b2d_x * costhe - b2d_y * sinthe;
++        b3d.y = b2d_x * sinthe + b2d_y * costhe;
++        b3d.z = b1d.z;
++        c3d.x = -b2d_x * costhe - c2d_y * sinthe;
++        c3d.y = -b2d_x * sinthe + c2d_y * costhe;
++        c3d.z = c1d.z;
++
++        // Step 5: A3
++        float3 a3, b3, c3;
++
++        a3.x = trns1.x * a3d.x + trns1.y * a3d.y + trns1.z * a3d.z;
++        a3.y = trns2.x * a3d.x + trns2.y * a3d.y + trns2.z * a3d.z;
++        a3.z = trns3.x * a3d.x + trns3.y * a3d.y + trns3.z * a3d.z;
++
++        b3.x = trns1.x * b3d.x + trns1.y * b3d.y + trns1.z * b3d.z;
++        b3.y = trns2.x * b3d.x + trns2.y * b3d.y + trns2.z * b3d.z;
++        b3.z = trns3.x * b3d.x + trns3.y * b3d.y + trns3.z * b3d.z;
++
++        c3.x = trns1.x * c3d.x + trns1.y * c3d.y + trns1.z * c3d.z;
++        c3.y = trns2.x * c3d.x + trns2.y * c3d.y + trns2.z * c3d.z;
++        c3.z = trns3.x * c3d.x + trns3.y * c3d.y + trns3.z * c3d.z;
++
++        // Corrected new coordinates
++        const float3 dxOw1 = a3 - a1;
++        const float3 dxHw2 = b3 - b1;
++        const float3 dxHw3 = c3 - c1;
++
++        storeFloat3(gm_xprime, ow1, xprime_ow1 + dxOw1);
++        storeFloat3(gm_xprime, hw2, xprime_hw2 + dxHw2);
++        storeFloat3(gm_xprime, hw3, xprime_hw3 + dxHw3);
++
++        if (c_updateVelocities)
++        {
++            // Add the position correction divided by dt to the velocity
++            storeFloat3(gm_v, ow1, dxOw1 * p.invdt + loadFloat3(gm_v, ow1));
++            storeFloat3(gm_v, hw2, dxHw2 * p.invdt + loadFloat3(gm_v, hw2));
++            storeFloat3(gm_v, hw3, dxHw3 * p.invdt + loadFloat3(gm_v, hw3));
++        }
++
++        if (c_computeVirial)
++        {
++            const float3 mdb = p.mH * dxHw2;
++            const float3 mdc = p.mH * dxHw3;
++            const float3 mdo = p.mO * dxOw1 + mdb + mdc;
++
++            virial[0] = -(x_ow1.x * mdo.x + dist21.x * mdb.x + dist31.x * mdc.x);
++            virial[1] = -(x_ow1.x * mdo.y + dist21.x * mdb.y + dist31.x * mdc.y);
++            virial[2] = -(x_ow1.x * mdo.z + dist21.x * mdb.z + dist31.x * mdc.z);
++            virial[3] = -(x_ow1.y * mdo.y + dist21.y * mdb.y + dist31.y * mdc.y);
++            virial[4] = -(x_ow1.y * mdo.z + dist21.y * mdb.z + dist31.y * mdc.z);
++            virial[5] = -(x_ow1.z * mdo.z + dist21.z * mdb.z + dist31.z * mdc.z);
++        }
++    }
++
++    if (c_computeVirial)
++    {
++        reduceVirial(virial, sm_virial, gm_virialScaled, tid, simdLane, simdGroup, c_settleThreads / 32);
++    }
++}
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+index 7173a9b..7ad2924 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+@@ -19,10 +19,12 @@
+ 
+ #include "gromacs/gpu_utils/device_context.h"
+ #include "gromacs/gpu_utils/metal_runtime.h"
++#include "gromacs/gpu_utils/metalutils.h"
+ #include "gromacs/hardware/device_information.h"
+ #include "gromacs/hardware/device_management.h"
+ #include "gromacs/mdtypes/simulation_workload.h"
+ #include "gromacs/nbnxm/gpu_common.h"
++#include "gromacs/nbnxm/grid.h"
+ #include "gromacs/nbnxm/gpu_data_mgmt.h"
+ #include "gromacs/nbnxm/nbnxm_gpu.h"
+ #include "gromacs/nbnxm/nbnxm_gpu_buffer_ops_internal.h"
+@@ -30,6 +32,7 @@
+ #include "gromacs/utility/exceptions.h"
+ #include "gromacs/utility/fatalerror.h"
+ #include "gromacs/utility/gmxassert.h"
++#include "gromacs/math/functions.h"
+ 
+ #include "nbnxm_metal_kernels_source.h" // generated: c_nbnxmMetalKernelSource
+ #include "nbnxm_metal_types.h"
+@@ -336,14 +339,51 @@ int gpu_min_ci_balanced(NbnxmGpu* nb)
+     return nb != nullptr ? c_minCiBalancedFactor * nb->deviceContext_->deviceInfo().compute_units : 0;
+ }
+ 
+-void launchNbnxmKernelTransformXToXq(const Grid& /* grid */,
+-                                     NbnxmGpu* /* nb */,
+-                                     DeviceBuffer<Float3> /* d_x */,
+-                                     const DeviceStream& /* deviceStream */,
+-                                     unsigned int /* numColumnsMax */,
+-                                     int /* gridId */)
++void launchNbnxmKernelTransformXToXq(const Grid&          grid,
++                                     NbnxmGpu*            nb,
++                                     DeviceBuffer<Float3> d_x,
++                                     const DeviceStream&  deviceStream,
++                                     const unsigned int   numColumnsMax,
++                                     const int            gridId)
+ {
+-    GMX_RELEASE_ASSERT(false, "NBNXM buffer ops are not supported with Metal");
++    // Same layout as XToXqParams in nbnxm_metal_kernels.metal
++    struct XToXqParams
++    {
++        int numColumns;
++        int cellOffset;
++        int numAtomsPerCell;
++        int columnOffset;
++    };
++    constexpr int c_bufOpsThreadsPerGroup = 128;
++    // A key no flavour of the non-bonded kernels uses
++    constexpr int c_xToXqPipelineKey = 1 << 21;
++
++    auto it = nb->pipelines.find(c_xToXqPipelineKey);
++    if (it == nb->pipelines.end())
++    {
++        it = nb->pipelines
++                     .emplace(c_xToXqPipelineKey,
++                              metal::makePipeline(nb->library, "nbnxm_x_to_xq", nullptr, 0, 32, c_bufOpsThreadsPerGroup))
++                     .first;
++    }
++
++    const XToXqParams params = { grid.numColumns(),
++                                 grid.cellOffset(),
++                                 grid.numAtomsPerCell(),
++                                 static_cast<int>(numColumnsMax) * gridId };
++
++    KernelLaunchConfig config;
++    config.blockSize[0] = c_bufOpsThreadsPerGroup;
++    config.blockSize[1] = 1;
++    config.blockSize[2] = 1;
++    config.gridSize[0] = divideRoundUp(grid.numCellsColumnMax() * grid.numAtomsPerCell(), c_bufOpsThreadsPerGroup);
++    config.gridSize[1] = grid.numColumns();
++    config.gridSize[2] = 1;
++    GMX_ASSERT(config.gridSize[0] > 0, "Can not have empty grid, early return above avoids this");
++
++    const auto args = prepareGpuKernelArguments(
++            it->second, config, &params, &nb->atdat->xq, &d_x, &nb->atomIndices, &nb->cxy_na, &nb->cxy_ind);
++    launchGpuKernel(it->second, config, deviceStream, nullptr, "XbufferOps", args);
+ }
+ 
+ } // namespace gmx
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+index 5298f51..2023350 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+@@ -510,3 +510,41 @@ kernel void nbnxm_prune(device const float4*   xq             [[buffer(0)]],
+         }
+     }
+ }
++
++/* ------------------------------------------------------------------------- */
++/* X buffer operations: coordinates from rvec to the nbnxm layout            */
++/* ------------------------------------------------------------------------- */
++
++struct XToXqParams
++{
++    int numColumns;
++    int cellOffset;
++    int numAtomsPerCell;
++    int columnOffset; // start of this grid's columns in cxy_na and cxy_ind
++};
++
++/* Port of nbnxmKernelTransformXToXq: threadgroups along y are the grid
++ * columns, threads along x the atoms of a column. Only xyz are written;
++ * the charge in w is set when the atom data is initialized. */
++kernel void nbnxm_x_to_xq(constant XToXqParams& p [[buffer(0)]],
++                          device float4*        gm_xq [[buffer(1)]],
++                          const device float*   gm_x [[buffer(2)]],
++                          const device int*     gm_atomIndex [[buffer(3)]],
++                          const device int*     gm_numAtoms [[buffer(4)]],
++                          const device int*     gm_cellIndex [[buffer(5)]],
++                          uint2                 gid [[thread_position_in_grid]])
++{
++    const int cxy = int(gid.y);
++    if (cxy >= p.numColumns)
++    {
++        return;
++    }
++    const int numAtoms = gm_numAtoms[p.columnOffset + cxy];
++    const int offset   = (p.cellOffset + gm_cellIndex[p.columnOffset + cxy]) * p.numAtomsPerCell;
++    const int a        = int(gid.x);
++    if (a < numAtoms)
++    {
++        const int src = gm_atomIndex[a + offset];
++        gm_xq[a + offset].xyz = float3(gm_x[3 * src], gm_x[3 * src + 1], gm_x[3 * src + 2]);
++    }
++}
+diff --git a/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp b/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp
+index 3cf6ad8..a815ae9 100644
+--- a/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp
++++ b/src/gromacs/nbnxm/nbnxm_gpu_buffer_ops.cpp
+@@ -73,8 +73,8 @@ void nbnxn_gpu_x_to_nbat_x(const Grid&           grid,
+                            int                   numColumnsMax,
+                            bool                  mustInsertNonLocalDependency)
+ {
+-    GMX_ASSERT(bool(GMX_GPU_CUDA) || bool(GMX_GPU_SYCL) || bool(GMX_GPU_HIP),
+-               "NBNXM X buffer operations only supported in CUDA, SYCL and HIP");
++    GMX_ASSERT(bool(GMX_GPU_CUDA) || bool(GMX_GPU_SYCL) || bool(GMX_GPU_HIP) || bool(GMX_GPU_METAL),
++               "NBNXM X buffer operations only supported in CUDA, SYCL, HIP and Metal");
+     GMX_ASSERT(nb, "Need a valid nbnxn_gpu object");
+     InteractionLocality interactionLoc = atomToInteractionLocality(locality);
+ 

@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# Validate the Metal GPU backend against the CPU build of GROMACS.
+#
+#   scripts/validate-metal.sh [--cpu-gmx PATH] [--metal-gmx PATH] [--workdir DIR]
+#
+# Builds a 12k-atom SPC/E water box, makes a short CPU trajectory, then reruns its
+# frames with each non-bonded kernel flavour on the CPU and on the Metal GPU and
+# compares LJ and Coulomb energies frame by frame, plus the pressure of a step-0
+# run (which checks forces through the virial). For the flavours with PME
+# electrostatics it then runs PME on the GPU too, and compares the reciprocal
+# energy, the pressure and every atom's force with the CPU. Then it checks bonded
+# interactions on the GPU (-bonded gpu vs -bonded cpu, on solvated lysozyme with
+# three force fields: every bonded type the GPU does) and the GPU update (-update gpu
+# vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling). The reference runs use the CPU
+# build (./install, from scripts/build.sh) if present, else the Metal build
+# itself with -nb cpu, which runs the same CPU SIMD kernels.
+#   scripts/build.sh --metal    (Metal, ./install-metal)
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CPU_GMX=""
+METAL_GMX="$ROOT/install-metal/bin/gmx"
+WORK=""
+THREADS="${THREADS:-$(( $(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 8) ))}"
+ETOL="${ETOL:-2e-5}"   # max relative energy difference
+FTOL="${FTOL:-2e-5}"   # max RMS relative force difference
+PTOL="${PTOL:-0.5}"    # max pressure difference in bar
+BTOL="${BTOL:-5e-5}"   # max relative bonded energy difference (the log prints 6 digits)
+XTOL="${XTOL:-1e-4}"   # max coordinate difference after 20 steps, nm
+VTOL="${VTOL:-1e-3}"   # max RMS velocity difference after 20 steps, relative to RMS v
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cpu-gmx)   CPU_GMX="$2"; shift 2 ;;
+    --metal-gmx) METAL_GMX="$2"; shift 2 ;;
+    --workdir)   WORK="$2"; shift 2 ;;
+    -h|--help)   sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+if [[ -z "$CPU_GMX" ]]; then
+  if [[ -x "$ROOT/install/bin/gmx" ]]; then CPU_GMX="$ROOT/install/bin/gmx"; else CPU_GMX="$METAL_GMX"; fi
+fi
+[[ -x "$CPU_GMX" && -x "$METAL_GMX" ]] || { echo "Need $METAL_GMX (scripts/build.sh --metal)" >&2; exit 1; }
+abspath() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+CPU_GMX="$(abspath "$CPU_GMX")"; METAL_GMX="$(abspath "$METAL_GMX")"
+echo "Reference: $CPU_GMX (-nb cpu)"
+echo "Metal:     $METAL_GMX (-nb gpu)"
+"$METAL_GMX" --version 2>/dev/null | grep -q "GPU support: *Metal" || { echo "$METAL_GMX is not a Metal build" >&2; exit 1; }
+WORK="${WORK:-$(mktemp -d -t gmx-metal-validate)}"
+mkdir -p "$WORK" && cd "$WORK"
+echo "Working in $WORK"
+
+C() { "$CPU_GMX" "$@" -quiet; }
+M() { "$METAL_GMX" "$@" -quiet; }
+run() { local log="$1"; shift; "$@" > "$log" 2>&1 || { echo "FAILED: $*  (see $WORK/$log)" >&2; tail -20 "$log" >&2; exit 1; }; }
+
+# --- system: SPC/E water, energy-minimized, 2 ps NVT trajectory -------------------
+run solvate.log C solvate -cs spc216 -box 5 5 5 -o water.gro
+NW=$(grep -c OW water.gro)
+for ff in oplsaa amber99sb-ildn; do
+  printf '#include "%s.ff/forcefield.itp"\n#include "%s.ff/spce.itp"\n[ system ]\nwater\n[ molecules ]\nSOL %s\n' \
+    "$ff" "$ff" "$NW" > "$ff.top"
+done
+cat > em.mdp <<'MDP'
+integrator = steep
+nsteps = 2000
+emtol = 500
+cutoff-scheme = Verlet
+coulombtype = PME
+MDP
+cat > traj.mdp <<'MDP'
+integrator = md
+dt = 0.002
+nsteps = 1000
+nstxout = 200
+cutoff-scheme = Verlet
+coulombtype = PME
+tcoupl = v-rescale
+tc-grps = System
+tau-t = 0.1
+ref-t = 300
+gen-vel = yes
+gen-temp = 300
+gen-seed = 1234
+constraints = h-bonds
+MDP
+run em-grompp.log C grompp -f em.mdp -c water.gro -p oplsaa.top -o em.tpr
+run em.log C mdrun -s em.tpr -deffnm em -ntmpi 1 -ntomp "$THREADS"
+run traj-grompp.log C grompp -f traj.mdp -c em.gro -p oplsaa.top -o traj.tpr
+run traj.log C mdrun -s traj.tpr -deffnm traj -ntmpi 1 -ntomp "$THREADS"
+
+# --- is there a compatible Metal GPU? (exit 77 = skipped, e.g. on a VM without one)
+"$METAL_GMX" mdrun -s traj.tpr -deffnm probe -nsteps 0 -nb auto -ntmpi 1 -ntomp "$THREADS" -quiet > probe.out 2>&1 || true
+if ! grep -q "1 compatible GPU" probe.log 2>/dev/null; then
+  echo "SKIPPED: no compatible Metal GPU found:"; grep -A3 "GPU info" probe.log 2>/dev/null || tail -5 probe.out
+  exit 77
+fi
+grep -A1 "GPU info" probe.log | tail -1
+
+# --- flavours: name | topology | mdp lines -----------------------------------------
+BASE=$'integrator = md\nnstcalcenergy = 1\nnstenergy = 1\ncutoff-scheme = Verlet\nconstraints = h-bonds'
+FLAVOURS=(
+  "ewald|oplsaa|coulombtype = PME;rcoulomb = 1.0;rvdw = 1.0"
+  "ewald-twin|oplsaa|coulombtype = PME;rcoulomb = 1.2;rvdw = 1.0;fourierspacing = 0.14"
+  "reaction-field|oplsaa|coulombtype = Reaction-Field;epsilon-rf = 0;rcoulomb = 1.1;rvdw = 1.1"
+  "cut-off|oplsaa|coulombtype = Cut-off;rcoulomb = 1.1;rvdw = 1.1"
+  "force-switch|oplsaa|coulombtype = PME;rcoulomb = 1.1;rvdw = 1.1;vdw-modifier = Force-switch;rvdw-switch = 0.9"
+  "potential-switch|oplsaa|coulombtype = PME;rcoulomb = 1.1;rvdw = 1.1;vdw-modifier = Potential-switch;rvdw-switch = 0.9"
+  "lj-pme|oplsaa|coulombtype = PME;vdwtype = PME;rcoulomb = 1.0;rvdw = 1.0"
+  "ewald-LB|amber99sb-ildn|coulombtype = PME;rcoulomb = 1.0;rvdw = 1.0"
+  "lj-pme-LB|amber99sb-ildn|coulombtype = PME;vdwtype = PME;rcoulomb = 1.0;rvdw = 1.0;lj-pme-comb-rule = Lorentz-Berthelot"
+)
+
+energies() { printf 'LJ-(SR)\nCoulomb-(SR)\n\n' | C energy -f "$1" -o "$2" -xvg none > /dev/null 2>&1; }
+pressure() { printf 'Pres-XX\nPres-YY\nPres-ZZ\n\n' | C energy -f "$1" -o "$2" -xvg none > /dev/null 2>&1; }
+recip() { printf 'Coul.-recip.\n\n' | C energy -f "$1" -o "$2" -xvg none > /dev/null 2>&1; }
+forces() { C dump -f "$1" 2>/dev/null | awk '/^ *f\[/ { sub(/.*=\{/, ""); gsub(/[{},]/, " "); print $1, $2, $3 }' > "$2"; }
+maxpdiff() {
+  paste "$1" "$2" | awk '
+      function abs(v) { return v < 0 ? -v : v }
+      { for (i = 2; i <= 4; i++) { d = abs($i - $(i+4)); if (d > m) m = d } } END { printf "%.3f\n", m }'
+}
+
+FAIL=0
+printf '%-17s %12s %14s %14s  %s\n' flavour "rel dLJ" "rel dCoul" "dP (bar)" result
+for entry in "${FLAVOURS[@]}"; do
+  IFS='|' read -r name top lines <<< "$entry"
+  printf '%s\n%s\n' "$BASE" "${lines//;/$'\n'}" > "$name.mdp"
+  printf 'nsteps = 0\nnstfout = 1\n' | cat "$name.mdp" - > "$name-s0.mdp"
+  run "$name-grompp.log" C grompp -f "$name.mdp" -c em.gro -p "$top.top" -o "$name.tpr" -maxwarn 2
+  run "$name-s0-grompp.log" C grompp -f "$name-s0.mdp" -c em.gro -p "$top.top" -o "$name-s0.tpr" -maxwarn 2
+  run "$name-rc.log" C mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rc" -nb cpu -ntmpi 1 -ntomp "$THREADS"
+  run "$name-rg.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rg" -nb gpu -pme cpu -ntmpi 1 -ntomp "$THREADS"
+  run "$name-pc.log" C mdrun -s "$name-s0.tpr" -deffnm "$name-pc" -nb cpu -ntmpi 1 -ntomp "$THREADS"
+  # -update cpu: the step-0 pressure is to check the non-bonded virial, not the GPU
+  # constraint virial (the update section below checks that)
+  run "$name-pg.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pg" -nb gpu -pme cpu -update cpu -ntmpi 1 -ntomp "$THREADS"
+  grep -q "1 GPU selected" "$name-rg.log" || { echo "$name: the Metal run did not use the GPU" >&2; exit 1; }
+  energies "$name-rc.edr" "$name-rc.xvg"; energies "$name-rg.edr" "$name-rg.xvg"
+  pressure "$name-pc.edr" "$name-pc.xvg"; pressure "$name-pg.edr" "$name-pg.xvg"
+  read -r dlj dc < <(paste "$name-rc.xvg" "$name-rg.xvg" | awk '
+      function abs(v) { return v < 0 ? -v : v }
+      { a = abs($2-$5)/abs($2); b = abs($3-$6)/abs($3); if (a > mlj) mlj = a; if (b > mc) mc = b }
+      END { printf "%.2e %.2e\n", mlj, mc }')
+  dp=$(maxpdiff "$name-pc.xvg" "$name-pg.xvg")
+  ok=$(awk -v a="$dlj" -v b="$dc" -v p="$dp" -v et="$ETOL" -v pt="$PTOL" 'BEGIN { print (a <= et && b <= et && p <= pt) ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s  %s\n' "$name" "$dlj" "$dc" "$dp" "$ok"
+done
+
+# --- PME on the GPU (electrostatics only: PME on the GPU does not do LJ-PME) -------
+echo
+printf '%-17s %12s %14s %14s  %s\n' "PME on GPU" "rel dRecip" "rms rel dF" "dP (bar)" result
+for entry in "${FLAVOURS[@]}"; do
+  IFS='|' read -r name top lines <<< "$entry"
+  [[ "$lines" == *"coulombtype = PME"* && "$lines" != *"vdwtype = PME"* ]] || continue
+  run "$name-rp.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rp" -nb gpu -pme gpu -ntmpi 1 -ntomp "$THREADS"
+  run "$name-pp.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pp" -nb gpu -pme gpu -update cpu -notunepme -ntmpi 1 -ntomp "$THREADS"
+  grep -q "PME tasks will do all aspects on the GPU" "$name-pp.log" || { echo "$name: PME did not run on the GPU" >&2; exit 1; }
+  recip "$name-rc.edr" "$name-rc-recip.xvg"; recip "$name-rp.edr" "$name-rp-recip.xvg"
+  pressure "$name-pp.edr" "$name-pp.xvg"
+  forces "$name-pc.trr" "$name-pc-f.txt"; forces "$name-pp.trr" "$name-pp-f.txt"
+  drecip=$(paste "$name-rc-recip.xvg" "$name-rp-recip.xvg" | awk '
+      function abs(v) { return v < 0 ? -v : v }
+      { a = abs($2-$4)/abs($2); if (a > m) m = a } END { printf "%.2e\n", m }')
+  df=$(paste "$name-pc-f.txt" "$name-pp-f.txt" | awk '
+      { for (i = 1; i <= 3; i++) { d = $i - $(i+3); num += d*d; den += $i*$i } }
+      END { if (NR == 0 || den == 0) print "nan"; else printf "%.2e\n", sqrt(num/den) }')
+  dp=$(maxpdiff "$name-pc.xvg" "$name-pp.xvg")
+  ok=$(awk -v a="$drecip" -v f="$df" -v p="$dp" -v et="$ETOL" -v ft="$FTOL" -v pt="$PTOL" 'BEGIN { print (a <= et && f <= ft && p <= pt) ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s  %s\n' "$name" "$drecip" "$df" "$dp" "$ok"
+done
+
+# --- bonded interactions on the GPU: solvated lysozyme, three force fields ---------
+# Between them: bonds, angles, Urey-Bradley, proper, periodic improper, improper and
+# Ryckaert-Bellemans dihedrals, and LJ-14/Coulomb-14 pairs.
+PDB="$ROOT/gromacs/src/testutils/simulationdatabase/lysozyme.pdb"
+cat > lyso-em.mdp <<'MDP'
+integrator = steep
+nsteps = 300
+emtol = 500
+cutoff-scheme = Verlet
+coulombtype = PME
+MDP
+printf '%s\nnsteps = 0\nnstfout = 1\nconstraints = none\ncoulombtype = PME\nrcoulomb = 1.0\nrvdw = 1.0\n' "$BASE" \
+  | grep -v '^constraints = h-bonds' > lyso-s0.mdp
+# term name | log name: the bonded terms of the energy file
+bondedterms() { awk '
+    /Energies \(kJ\/mol\)/ { e = 1; next }
+    e && NF == 0 && n > 0 { exit }
+    e && have { for (i = 1; i <= NF; i++) print names[i] "|" $i; have = 0; n++; next }
+    e { split("", names); for (i = 0; 15 * i < length($0); i++) { t = substr($0, 15 * i + 1, 15); gsub(/^ +| +$/, "", t); names[i + 1] = t }; have = 1 }' "$1" \
+  | grep -E '^(Bond|Angle|U-B|Proper Dih\.|Improper Dih\.|Per\. Imp\. Dih\.|Ryckaert-Bell\.|LJ-14|Coulomb-14)\|'; }
+echo
+printf '%-17s %12s %14s %14s  %s\n' "bonded on GPU" "rel dBonded" "rms rel dF" "terms" result
+for ff in amber99sb-ildn charmm27 oplsaa; do
+  water=tip3p; [[ "$ff" == oplsaa ]] && water=spce
+  mkdir -p "lyso-$ff"
+  (
+    cd "lyso-$ff"
+    run pdb2gmx.log C pdb2gmx -f "$PDB" -o prot.gro -p topol.top -ff "$ff" -water "$water" -ignh
+    run editconf.log C editconf -f prot.gro -o box.gro -d 0.9 -bt dodecahedron
+    run solvate.log C solvate -cp box.gro -cs spc216 -o solv.gro -p topol.top
+    run em-grompp.log C grompp -f ../lyso-em.mdp -c solv.gro -p topol.top -o em.tpr -maxwarn 2
+    run em.log C mdrun -s em.tpr -deffnm em -ntmpi 1 -ntomp "$THREADS"
+    run s0-grompp.log C grompp -f ../lyso-s0.mdp -c em.gro -p topol.top -o s0.tpr -maxwarn 2
+    for b in cpu gpu; do
+      run "s0-$b.out" M mdrun -s s0.tpr -deffnm "s0-$b" -nb gpu -pme gpu -bonded "$b" -notunepme -ntmpi 1 -ntomp "$THREADS"
+    done
+  )
+  d="lyso-$ff"
+  grep -q "most bonded interactions on the GPU" "$d/s0-gpu.log" || { echo "$ff: bonded interactions did not run on the GPU" >&2; exit 1; }
+  bondedterms "$d/s0-cpu.log" > "$d/bonded-cpu.txt"; bondedterms "$d/s0-gpu.log" > "$d/bonded-gpu.txt"
+  nterms=$(wc -l < "$d/bonded-cpu.txt" | tr -d ' ')
+  db=$(paste -d'|' "$d/bonded-cpu.txt" "$d/bonded-gpu.txt" | awk -F'|' '
+      function abs(v) { return v < 0 ? -v : v }
+      $1 != $3 { print "mismatch"; exit } { a = abs($2-$4)/abs($2); if (a > m) m = a } END { printf "%.2e\n", m }')
+  forces "$d/s0-cpu.trr" "$d/f-cpu.txt"; forces "$d/s0-gpu.trr" "$d/f-gpu.txt"
+  df=$(paste "$d/f-cpu.txt" "$d/f-gpu.txt" | awk '
+      { for (i = 1; i <= 3; i++) { x = $i - $(i+3); num += x*x; den += $i*$i } }
+      END { if (NR == 0 || den == 0) print "nan"; else printf "%.2e\n", sqrt(num/den) }')
+  ok=$(awk -v a="$db" -v f="$df" -v bt="$BTOL" -v ft="$FTOL" -v n="$nterms" 'BEGIN { print (a != "mismatch" && n >= 6 && a <= bt && f <= ft) ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s  %s\n' "$ff" "$db" "$df" "$nterms" "$ok"
+done
+
+# --- update and constraints on the GPU: 20 steps, compared with -update cpu ---------
+# Both runs do everything else on the GPU; the difference is the integrator, SETTLE,
+# LINCS and the coupling, and stays at float rounding for these few steps.
+lastframe() {  # gmx dump of a .trr -> "x y z vx vy vz" per atom of the last frame
+  C dump -f "$1" 2>/dev/null | awk '
+      / frame [0-9]+:$/ { n++; i = 0; j = 0 }
+      /^ *x\[/ { sub(/.*=\{/, ""); gsub(/[{},]/, " "); x[n, i++] = $1 " " $2 " " $3 }
+      /^ *v\[/ { sub(/.*=\{/, ""); gsub(/[{},]/, " "); v[n, j++] = $1 " " $2 " " $3 }
+      END { for (k = 0; k < i; k++) print x[n, k], v[n, k] }'; }
+UPDBASE=$'integrator = md\ndt = 0.002\nnsteps = 20\nnstxout = 20\nnstvout = 20\nnstcalcenergy = 1\nnstenergy = 1\ncutoff-scheme = Verlet\ncoulombtype = PME\nrcoulomb = 1.0\nrvdw = 1.0\nconstraints = h-bonds\nnstlist = 10\nverlet-buffer-tolerance = -1\nrlist = 1.1\ngen-vel = yes\ngen-temp = 300\ngen-seed = 3\nld-seed = 5'
+UPDATES=(
+  "water-settle|.|em.gro|oplsaa.top|tcoupl = v-rescale;tc-grps = System;tau-t = 0.1;ref-t = 300;pcoupl = C-rescale;tau-p = 1;ref-p = 1;compressibility = 4.5e-5;nstpcouple = 5"
+  "water-pr|.|em.gro|oplsaa.top|tcoupl = berendsen;tc-grps = System;tau-t = 0.1;ref-t = 300;pcoupl = Parrinello-Rahman;tau-p = 1;ref-p = 1;compressibility = 4.5e-5"
+  "lyso-lincs|lyso-amber99sb-ildn|em.gro|topol.top|tcoupl = v-rescale;tc-grps = Protein Water;tau-t = 0.1 0.1;ref-t = 300 300"
+)
+echo
+printf '%-17s %12s %14s %14s  %s\n' "update on GPU" "max dx (nm)" "rms dv/rms v" "dP (bar)" result
+for entry in "${UPDATES[@]}"; do
+  IFS='|' read -r name dir gro top lines <<< "$entry"
+  printf '%s\n%s\n' "$UPDBASE" "${lines//;/$'\n'}" > "$name.mdp"
+  run "$name-grompp.log" C grompp -f "$name.mdp" -c "$dir/$gro" -p "$dir/$top" -o "$name.tpr" -maxwarn 2
+  for u in cpu gpu; do
+    run "$name-$u.out" M mdrun -s "$name.tpr" -deffnm "$name-$u" -nb gpu -pme gpu -update "$u" -notunepme -ntmpi 1 -ntomp "$THREADS"
+  done
+  grep -q "update and constrain coordinates on the GPU" "$name-gpu.log" || { echo "$name: the update did not run on the GPU" >&2; exit 1; }
+  lastframe "$name-cpu.trr" > "$name-cpu.txt"; lastframe "$name-gpu.trr" > "$name-gpu.txt"
+  read -r dx dv < <(paste "$name-cpu.txt" "$name-gpu.txt" | awk '
+      { d = 0; for (i = 1; i <= 3; i++) d += ($i - $(i+6))^2; d = sqrt(d); if (d > mx) mx = d
+        for (i = 4; i <= 6; i++) { num += ($i - $(i+6))^2; den += $i^2 } }
+      END { if (NR == 0 || den == 0) print "nan nan"; else printf "%.2e %.2e\n", mx, sqrt(num/den) }')
+  pressure "$name-cpu.edr" "$name-cpu-p.xvg"; pressure "$name-gpu.edr" "$name-gpu-p.xvg"
+  dp=$(maxpdiff "$name-cpu-p.xvg" "$name-gpu-p.xvg")
+  ok=$(awk -v x="$dx" -v v="$dv" -v xt="$XTOL" -v vt="$VTOL" 'BEGIN { print (x != "nan" && x <= xt && v <= vt) ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s  %s\n' "$name" "$dx" "$dv" "$dp" "$ok"
+done
+exit $FAIL

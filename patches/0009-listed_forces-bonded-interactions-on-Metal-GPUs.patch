@@ -1,0 +1,1013 @@
+From c04236b53fe7d3ccdb4d9de39776825dfdf4ea32 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:47:38 +0530
+Subject: [PATCH 9/9] listed_forces: bonded interactions on Metal GPUs
+
+Port bonded_kernel_gpu and its device functions to MSL
+(listed_forces_metal_kernels.metal), with the virial and the energies
+as function constants: bonds, angles, Urey-Bradley, proper, periodic
+improper, improper and Ryckaert-Bellemans dihedrals, and LJ-14 with
+Coulomb-14 pairs. Shift forces are summed in threadgroup memory with
+compare-and-swap, as Metal has no float atomics there; energies are
+summed per SIMD-group.
+
+The shared host code in listed_forces_gpu_impl_gpu.cpp is used as is;
+listed_forces_gpu_internal_metal.cpp launches the kernel. Enable the
+Bonded capability for Metal and drop the CPU-only stub for Metal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/capabilities.h          |   2 +-
+ src/gromacs/listed_forces/CMakeLists.txt      |  11 +
+ .../listed_forces/listed_forces_gpu_impl.cpp  |   4 +-
+ .../listed_forces_gpu_internal_metal.cpp      | 155 ++++
+ .../listed_forces_metal_kernels.metal         | 762 ++++++++++++++++++
+ 5 files changed, 931 insertions(+), 3 deletions(-)
+ create mode 100644 src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp
+ create mode 100644 src/gromacs/listed_forces/listed_forces_metal_kernels.metal
+
+diff --git a/src/gromacs/gpu_utils/capabilities.h b/src/gromacs/gpu_utils/capabilities.h
+index 1f5eb00..44b33a9 100644
+--- a/src/gromacs/gpu_utils/capabilities.h
++++ b/src/gromacs/gpu_utils/capabilities.h
+@@ -80,7 +80,7 @@ struct GpuConfigurationCapabilities
+                                     || GMX_GPU_FFT_BBFFT || GMX_GPU_FFT_ONEMATH || GMX_GPU_FFT_VKFFT
+                                     || GMX_GPU_FFT_CUFFT || GMX_GPU_FFT_CLFFT || GMX_GPU_METAL);
+     //! Whether this configuration supports running bonded kernels on the device
+-    static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL && !GMX_GPU_METAL;
++    static constexpr bool Bonded = GMX_GPU && !GMX_GPU_OPENCL;
+     //! Whether this configuration supports running update+LINCS+SETTLE kernels on the device
+     static constexpr bool Update = GMX_GPU && !GMX_GPU_OPENCL;
+     //! Whether this configuration supports running the direct GPU communication path with thread-MPI
+diff --git a/src/gromacs/listed_forces/CMakeLists.txt b/src/gromacs/listed_forces/CMakeLists.txt
+index d1aebce..035169d 100644
+--- a/src/gromacs/listed_forces/CMakeLists.txt
++++ b/src/gromacs/listed_forces/CMakeLists.txt
+@@ -68,6 +68,17 @@ elseif(GMX_GPU_HIP)
+        )
+ endif()
+ 
++if (GMX_GPU_METAL)
++    gmx_add_libgromacs_sources(
++        listed_forces_gpu_impl_gpu.cpp
++        listed_forces_gpu_internal_metal.cpp
++        )
++    # The kernel is compiled at run time from source embedded in libgromacs.
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/listed_forces_metal_kernels.metal
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/listed_forces_metal_kernels_source.h
++                           c_listedForcesMetalKernelSource)
++endif()
++
+ if (GMX_GPU_SYCL)
+     gmx_add_libgromacs_sources(
+         listed_forces_gpu_impl_gpu.cpp
+diff --git a/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp b/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
+index 78f6160..112e670 100644
+--- a/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
++++ b/src/gromacs/listed_forces/listed_forces_gpu_impl.cpp
+@@ -149,7 +149,7 @@ bool inputSupportsListedForcesGpu(const t_inputrec& ir, const gmx_mtop_t& mtop,
+     return errorReasons.isEmpty();
+ }
+ 
+-#if !GMX_GPU || GMX_GPU_OPENCL || GMX_GPU_METAL
++#if !GMX_GPU || GMX_GPU_OPENCL
+ 
+ class ListedForcesGpu::Impl
+ {
+@@ -199,6 +199,6 @@ void ListedForcesGpu::waitAccumulateEnergyTerms(gmx_enerdata_t* /* enerd */) {}
+ 
+ void ListedForcesGpu::clearEnergies() {}
+ 
+-#endif // !GMX_GPU || GMX_GPU_OPENCL || GMX_GPU_METAL
++#endif // !GMX_GPU || GMX_GPU_OPENCL
+ 
+ } // namespace gmx
+diff --git a/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp b/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp
+new file mode 100644
+index 0000000..c66fb50
+--- /dev/null
++++ b/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp
+@@ -0,0 +1,155 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Launches the Metal bonded kernel.
++ *
++ *  The Metal counterpart of listed_forces_gpu_internal.cu (CUDA) and
++ *  listed_forces_gpu_internal_hip.cpp; the host code shared with them is
++ *  listed_forces_gpu_impl_gpu.cpp. The kernel is in
++ *  listed_forces_metal_kernels.metal.
++ *
++ *  \ingroup module_listed_forces
++ */
++#include "gmxpre.h"
++
++#include <cstddef>
++
++#include "gromacs/gpu_utils/metalutils.h"
++#include "gromacs/listed_forces/listed_forces_gpu.h"
++#include "gromacs/mdtypes/simulation_workload.h"
++#include "gromacs/pbcutil/ishift.h"
++#include "gromacs/timing/wallcycle.h"
++#include "gromacs/topology/idef.h"
++#include "gromacs/utility/gmxassert.h"
++
++#include "listed_forces_gpu_impl.h"
++#include "listed_forces_metal_kernels_source.h" // generated: c_listedForcesMetalKernelSource
++
++namespace gmx
++{
++
++namespace
++{
++
++// Same layout as BondedParams in listed_forces_metal_kernels.metal
++struct BondedParams
++{
++    PbcAiuc pbcAiuc;
++    float   electrostaticsScaleFactor;
++    int     iparamsStride;
++    int     vTotIndex[numFTypesOnGpu];
++    int     vTotCoulomb14Index;
++    int     numFTypeBonds[numFTypesOnGpu];
++    int     fTypeRangeStart[numFTypesOnGpu];
++    int     fTypeRangeEnd[numFTypesOnGpu];
++};
++
++// The kernel reads t_iparams as words; these are the words it uses.
++constexpr int wordOffset(std::size_t bytes)
++{
++    return static_cast<int>(bytes / sizeof(float));
++}
++static_assert(sizeof(real) == sizeof(float), "Metal kernels need single-precision t_iparams");
++static_assert(sizeof(t_iparams) % sizeof(float) == 0, "t_iparams must be whole words");
++static_assert(wordOffset(offsetof(t_iparams, harmonic.rA)) == 0 && wordOffset(offsetof(t_iparams, harmonic.krA)) == 1);
++static_assert(wordOffset(offsetof(t_iparams, u_b.thetaA)) == 0 && wordOffset(offsetof(t_iparams, u_b.kthetaA)) == 1
++              && wordOffset(offsetof(t_iparams, u_b.r13A)) == 2 && wordOffset(offsetof(t_iparams, u_b.kUBA)) == 3);
++static_assert(wordOffset(offsetof(t_iparams, pdihs.phiA)) == 0 && wordOffset(offsetof(t_iparams, pdihs.cpA)) == 1
++              && wordOffset(offsetof(t_iparams, pdihs.mult)) == 2 && sizeof(int) == sizeof(float));
++static_assert(wordOffset(offsetof(t_iparams, rbdihs.rbcA)) == 0 && NR_RBDIHS == 6);
++static_assert(wordOffset(offsetof(t_iparams, lj14.c6A)) == 0 && wordOffset(offsetof(t_iparams, lj14.c12A)) == 1);
++
++// The kernel switches on the position in fTypesOnGpu.
++static_assert(fTypesOnGpu[0] == InteractionFunction::Bonds && fTypesOnGpu[1] == InteractionFunction::Angles
++                      && fTypesOnGpu[2] == InteractionFunction::UreyBradleyPotential
++                      && fTypesOnGpu[3] == InteractionFunction::ProperDihedrals
++                      && fTypesOnGpu[4] == InteractionFunction::RyckaertBellemansDihedrals
++                      && fTypesOnGpu[5] == InteractionFunction::ImproperDihedrals
++                      && fTypesOnGpu[6] == InteractionFunction::PeriodicImproperDihedrals
++                      && fTypesOnGpu[7] == InteractionFunction::LennardJones14,
++              "The Metal bonded kernel needs this order of interaction types");
++static_assert(c_numShiftVectors == 45 && c_centralShiftIndex == 22, "Shift vectors as in the kernel");
++static_assert(c_threadsBondedPerBlock >= 3 * c_numShiftVectors,
++              "The kernel clears and reduces shift forces with one thread per component");
++
++void* bondedPipeline(bool calcVir, bool calcEner)
++{
++    static metal::KernelLibrary s_library(c_listedForcesMetalKernelSource);
++    return s_library.pipeline(
++            "bondedKernel", { { 0, true, int(calcVir) }, { 1, true, int(calcEner) } }, c_threadsBondedPerBlock);
++}
++
++} // namespace
++
++template<bool calcVir, bool calcEner>
++void ListedForcesGpu::Impl::launchKernel()
++{
++    GMX_ASSERT(haveInteractions_,
++               "Cannot launch bonded GPU kernels unless bonded GPU work was scheduled");
++
++    wallcycle_start_nocount(wcycle_, WallCycleCounter::LaunchGpuPp);
++    wallcycle_sub_start(wcycle_, WallCycleSubCounter::LaunchGpuBonded);
++
++    const int fTypeRangeEnd = kernelParams_.fTypeRangeEnd[numFTypesOnGpu - 1];
++
++    if (fTypeRangeEnd >= 0)
++    {
++        BondedParams params;
++        params.pbcAiuc                   = kernelParams_.pbcAiuc;
++        params.electrostaticsScaleFactor = kernelParams_.electrostaticsScaleFactor;
++        params.iparamsStride             = sizeof(t_iparams) / sizeof(float);
++        params.vTotCoulomb14Index        = static_cast<int>(InteractionFunction::Coulomb14);
++        for (int j = 0; j < numFTypesOnGpu; j++)
++        {
++            params.vTotIndex[j]       = static_cast<int>(kernelParams_.fTypesOnGpu[j]);
++            params.numFTypeBonds[j]   = kernelParams_.numFTypeBonds[j];
++            params.fTypeRangeStart[j] = kernelParams_.fTypeRangeStart[j];
++            params.fTypeRangeEnd[j]   = kernelParams_.fTypeRangeEnd[j];
++        }
++
++        void* kernel = bondedPipeline(calcVir, calcEner);
++        const auto& b = kernelBuffers_;
++        const auto args = prepareGpuKernelArguments(kernel,
++                                                    kernelLaunchConfig_,
++                                                    &params,
++                                                    &b.d_forceParams,
++                                                    &b.d_vTot,
++                                                    &b.d_iatoms[0],
++                                                    &b.d_iatoms[1],
++                                                    &b.d_iatoms[2],
++                                                    &b.d_iatoms[3],
++                                                    &b.d_iatoms[4],
++                                                    &b.d_iatoms[5],
++                                                    &b.d_iatoms[6],
++                                                    &b.d_iatoms[7],
++                                                    &d_xq_,
++                                                    &d_f_,
++                                                    &d_fShift_);
++        launchGpuKernel(kernel, kernelLaunchConfig_, deviceStream_, nullptr, "bonded_kernel_gpu<calcVir, calcEner>", args);
++    }
++
++    wallcycle_sub_stop(wcycle_, WallCycleSubCounter::LaunchGpuBonded);
++    wallcycle_stop(wcycle_, WallCycleCounter::LaunchGpuPp);
++}
++
++void ListedForcesGpu::launchKernel(const gmx::StepWorkload& stepWork)
++{
++    if (stepWork.computeEnergy)
++    {
++        // When we need the energy, we also need the virial
++        impl_->launchKernel<true, true>();
++    }
++    else if (stepWork.computeVirial)
++    {
++        impl_->launchKernel<true, false>();
++    }
++    else
++    {
++        impl_->launchKernel<false, false>();
++    }
++}
++
++} // namespace gmx
+diff --git a/src/gromacs/listed_forces/listed_forces_metal_kernels.metal b/src/gromacs/listed_forces/listed_forces_metal_kernels.metal
+new file mode 100644
+index 0000000..c6ba1ab
+--- /dev/null
++++ b/src/gromacs/listed_forces/listed_forces_metal_kernels.metal
+@@ -0,0 +1,762 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Metal kernel for bonded interactions.
++ *
++ *  Port of bonded_kernel_gpu and the device functions in
++ *  listed_forces_gpu_internal_shared.h (shared by CUDA and HIP). The host
++ *  side is listed_forces_gpu_internal_metal.cpp, whose BondedParams must
++ *  match the struct here.
++ *
++ *  One thread computes one interaction. Interactions of the same type are
++ *  contiguous in thread index, in whole SIMD-groups, in the order of
++ *  gmx::fTypesOnGpu: bonds, angles, Urey-Bradley, proper dihedrals,
++ *  Ryckaert-Bellemans dihedrals, improper dihedrals, periodic improper
++ *  dihedrals and LJ-14 pairs.
++ *
++ *  \ingroup module_listed_forces
++ */
++#include <metal_stdlib>
++using namespace metal;
++
++constant bool c_calcVir [[function_constant(0)]];
++constant bool c_calcEner [[function_constant(1)]];
++
++constant constexpr int   c_numFTypesOnGpu    = 8;
++constant constexpr int   c_numShiftVectors   = 45;
++constant constexpr int   c_centralShiftIndex = 22;
++constant constexpr float c_deg2RadF          = M_PI_F / 180.0F;
++constant constexpr float c_Pi                = M_PI_F;
++constant constexpr float c_realEps           = 5.96046448E-08F; // GMX_FLOAT_EPS
++constant constexpr int   c_nrRbDihs          = 6;
++
++// Indices into gmx::fTypesOnGpu
++enum FTypeIndex
++{
++    Bonds                     = 0,
++    Angles                    = 1,
++    UreyBradley               = 2,
++    ProperDihedrals           = 3,
++    RyckaertBellemans         = 4,
++    ImproperDihedrals         = 5,
++    PeriodicImproperDihedrals = 6,
++    LennardJones14            = 7,
++};
++
++// Same layout as PbcAiuc in pbcutil/pbc_aiuc.h.
++struct PbcAiuc
++{
++    float invBoxDiagZ;
++    float boxZX;
++    float boxZY;
++    float boxZZ;
++    float invBoxDiagY;
++    float boxYX;
++    float boxYY;
++    float invBoxDiagX;
++    float boxXX;
++};
++
++struct BondedParams
++{
++    PbcAiuc pbcAiuc;
++    float   electrostaticsScaleFactor;
++    int     iparamsStride; // sizeof(t_iparams) in floats
++    int     vTotIndex[c_numFTypesOnGpu]; // energy term of each type in d_vTot
++    int     vTotCoulomb14Index;
++    int     numFTypeBonds[c_numFTypesOnGpu];
++    int     fTypeRangeStart[c_numFTypesOnGpu];
++    int     fTypeRangeEnd[c_numFTypesOnGpu];
++};
++
++/* t_iparams is a union of structs of reals (and ints). Each member below is
++ * a word offset into one t_iparams; the host checks them with offsetof. */
++struct IParams
++{
++    const device float* p;
++    float               harmonic_rA() const { return p[0]; }
++    float               harmonic_krA() const { return p[1]; }
++    float               ub_thetaA() const { return p[0]; }
++    float               ub_kthetaA() const { return p[1]; }
++    float               ub_r13A() const { return p[2]; }
++    float               ub_kUBA() const { return p[3]; }
++    float               pdihs_phiA() const { return p[0]; }
++    float               pdihs_cpA() const { return p[1]; }
++    int                 pdihs_mult() const { return as_type<int>(p[2]); }
++    float               rbdihs_rbcA(int j) const { return p[j]; }
++    float               lj14_c6A() const { return p[0]; }
++    float               lj14_c12A() const { return p[1]; }
++};
++
++/* Shift forces for the virial, summed in threadgroup memory. Metal has no
++ * float atomics in threadgroup memory, so adds use compare-and-swap. */
++static inline void atomicAddLocal(threadgroup atomic_uint* address, float value)
++{
++    uint expected = atomic_load_explicit(address, memory_order_relaxed);
++    while (!atomic_compare_exchange_weak_explicit(address,
++                                                  &expected,
++                                                  as_type<uint>(as_type<float>(expected) + value),
++                                                  memory_order_relaxed,
++                                                  memory_order_relaxed))
++    {
++    }
++}
++
++struct ShiftForces
++{
++    threadgroup atomic_uint* s; // c_numShiftVectors * 3 floats
++
++    void add(int index, float3 f) const
++    {
++        atomicAddLocal(&s[3 * index], f.x);
++        atomicAddLocal(&s[3 * index + 1], f.y);
++        atomicAddLocal(&s[3 * index + 2], f.z);
++    }
++};
++
++/* Atomic force add. As staggeredAtomicAddForce in CUDA, consecutive threads
++ * start at different components to spread the atomics over memory. */
++static inline void addForce(device float* gm_f, float3 f, int index, int localId)
++{
++    device atomic_float* p = reinterpret_cast<device atomic_float*>(gm_f + 3 * index);
++    const int            o = localId % 3;
++    for (int d = 0; d < 3; d++)
++    {
++        const int c = (o + d) % 3;
++        atomic_fetch_add_explicit(p + c, f[c], memory_order_relaxed);
++    }
++}
++
++static inline int xyzToShiftIndex(int x, int y, int z)
++{
++    return 5 * (3 * (z + 1) + y + 1) + x + 2;
++}
++
++/* dr = r1 - r2 with periodic correction for an triclinic unit cell;
++ * returns the shift index when the virial is computed. */
++static inline int pbcDxAiuc(const PbcAiuc pbc, float4 r1, float4 r2, thread float3& dr)
++{
++    dr = r1.xyz - r2.xyz;
++
++    const float shz = rint(dr.z * pbc.invBoxDiagZ);
++    dr.x -= shz * pbc.boxZX;
++    dr.y -= shz * pbc.boxZY;
++    dr.z -= shz * pbc.boxZZ;
++
++    const float shy = rint(dr.y * pbc.invBoxDiagY);
++    dr.x -= shy * pbc.boxYX;
++    dr.y -= shy * pbc.boxYY;
++
++    const float shx = rint(dr.x * pbc.invBoxDiagX);
++    dr.x -= shx * pbc.boxXX;
++
++    if (c_calcVir)
++    {
++        return xyzToShiftIndex(-int(shx), -int(shy), -int(shz));
++    }
++    return 0;
++}
++
++static inline float cosAngle(float3 a, float3 b)
++{
++    const float ipab = dot(a, a) * dot(b, b);
++    float       cosval = (ipab > 0.0F) ? dot(a, b) * rsqrt(ipab) : 1.0F;
++    return clamp(cosval, -1.0F, 1.0F);
++}
++
++static inline float vecAngle(float3 a, float3 b)
++{
++    return atan2(length(cross(a, b)), dot(a, b));
++}
++
++static inline void harmonic(float kA, float xA, float x, thread float& V, thread float& F)
++{
++    const float dx = x - xA;
++    F              = -kA * dx;
++    if (c_calcEner)
++    {
++        V = 0.5F * kA * dx * dx;
++    }
++}
++
++struct Context
++{
++    const device int*    iatoms;
++    const device float*  iparams;
++    int                  iparamsStride;
++    const device float4* xq;
++    device float*        f;
++    ShiftForces          fShift;
++    PbcAiuc              pbc;
++    int                  localId;
++
++    IParams params(int type) const { return IParams{ iparams + type * iparamsStride }; }
++};
++
++static void bonds(const thread Context& c, int i, thread float& vtot)
++{
++    const int type = c.iatoms[3 * i];
++    const int ai   = c.iatoms[3 * i + 1];
++    const int aj   = c.iatoms[3 * i + 2];
++
++    float3    dx;
++    const int ki = pbcDxAiuc(c.pbc, c.xq[ai], c.xq[aj], dx);
++
++    const float dr2 = dot(dx, dx);
++    const float dr  = sqrt(dr2);
++
++    float vbond = 0.0F, fbond;
++    harmonic(c.params(type).harmonic_krA(), c.params(type).harmonic_rA(), dr, vbond, fbond);
++    if (c_calcEner)
++    {
++        vtot += vbond;
++    }
++
++    if (dr2 != 0.0F)
++    {
++        fbond *= rsqrt(dr2);
++        const float3 fij = fbond * dx;
++        addForce(c.f, fij, ai, c.localId);
++        addForce(c.f, -fij, aj, c.localId);
++        if (c_calcVir && ki != c_centralShiftIndex)
++        {
++            c.fShift.add(ki, fij);
++            c.fShift.add(c_centralShiftIndex, -fij);
++        }
++    }
++}
++
++static float bondAngle(const thread Context& c,
++                       float4                xi,
++                       float4                xj,
++                       float4                xk,
++                       thread float3&        r_ij,
++                       thread float3&        r_kj,
++                       thread float&         costh,
++                       thread int&           t1,
++                       thread int&           t2)
++{
++    t1    = pbcDxAiuc(c.pbc, xi, xj, r_ij);
++    t2    = pbcDxAiuc(c.pbc, xk, xj, r_kj);
++    costh = cosAngle(r_ij, r_kj);
++    return acos(costh);
++}
++
++static void angles(const thread Context& c, int i, thread float& vtot)
++{
++    const int4 d    = reinterpret_cast<const device int4*>(c.iatoms)[i];
++    const int  type = d.x;
++    const int  ai   = d.y;
++    const int  aj   = d.z;
++    const int  ak   = d.w;
++
++    float3      r_ij, r_kj;
++    float       cos_theta;
++    int         t1, t2;
++    const float theta = bondAngle(c, c.xq[ai], c.xq[aj], c.xq[ak], r_ij, r_kj, cos_theta, t1, t2);
++
++    float va = 0.0F, dVdt;
++    harmonic(c.params(type).harmonic_krA(), c.params(type).harmonic_rA() * c_deg2RadF, theta, va, dVdt);
++    if (c_calcEner)
++    {
++        vtot += va;
++    }
++
++    const float cos_theta2 = cos_theta * cos_theta;
++    if (cos_theta2 < 1.0F)
++    {
++        const float st     = dVdt * rsqrt(1.0F - cos_theta2);
++        const float sth    = st * cos_theta;
++        const float nrij_1 = rsqrt(dot(r_ij, r_ij));
++        const float nrkj_1 = rsqrt(dot(r_kj, r_kj));
++
++        const float cik = st * nrij_1 * nrkj_1;
++        const float cii = sth * nrij_1 * nrij_1;
++        const float ckk = sth * nrkj_1 * nrkj_1;
++
++        const float3 f_i = cii * r_ij - cik * r_kj;
++        const float3 f_k = ckk * r_kj - cik * r_ij;
++        const float3 f_j = -f_i - f_k;
++
++        addForce(c.f, f_i, ai, c.localId);
++        addForce(c.f, f_j, aj, c.localId);
++        addForce(c.f, f_k, ak, c.localId);
++
++        if (c_calcVir)
++        {
++            c.fShift.add(t1, f_i);
++            c.fShift.add(c_centralShiftIndex, f_j);
++            c.fShift.add(t2, f_k);
++        }
++    }
++}
++
++static void ureyBradley(const thread Context& c, int i, thread float& vtot)
++{
++    const int4 d    = reinterpret_cast<const device int4*>(c.iatoms)[i];
++    const int  type = d.x;
++    const int  ai   = d.y;
++    const int  aj   = d.z;
++    const int  ak   = d.w;
++
++    const IParams p    = c.params(type);
++    const float   th0A = p.ub_thetaA() * c_deg2RadF;
++    const float   kthA = p.ub_kthetaA();
++    const float   r13A = p.ub_r13A();
++    const float   kUBA = p.ub_kUBA();
++
++    float3      r_ij, r_kj;
++    float       cos_theta;
++    int         t1, t2;
++    const float theta = bondAngle(c, c.xq[ai], c.xq[aj], c.xq[ak], r_ij, r_kj, cos_theta, t1, t2);
++
++    float va = 0.0F, dVdt;
++    harmonic(kthA, th0A, theta, va, dVdt);
++    if (c_calcEner)
++    {
++        vtot += va;
++    }
++
++    float3    r_ik;
++    const int ki = pbcDxAiuc(c.pbc, c.xq[ai], c.xq[ak], r_ik);
++
++    const float dr2 = dot(r_ik, r_ik);
++    const float dr  = dr2 * rsqrt(dr2);
++
++    float vbond = 0.0F, fbond;
++    harmonic(kUBA, r13A, dr, vbond, fbond);
++
++    const float cos_theta2 = cos_theta * cos_theta;
++
++    float3 f_i = float3(0.0F);
++    float3 f_j = float3(0.0F);
++    float3 f_k = float3(0.0F);
++
++    if (cos_theta2 < 1.0F)
++    {
++        const float st    = dVdt * rsqrt(1.0F - cos_theta2);
++        const float sth   = st * cos_theta;
++        const float nrkj2 = dot(r_kj, r_kj);
++        const float nrij2 = dot(r_ij, r_ij);
++
++        const float cik = st * rsqrt(nrkj2 * nrij2);
++        const float cii = sth / nrij2;
++        const float ckk = sth / nrkj2;
++
++        f_i = cii * r_ij - cik * r_kj;
++        f_k = ckk * r_kj - cik * r_ij;
++        f_j = -f_i - f_k;
++
++        if (c_calcVir)
++        {
++            c.fShift.add(t1, f_i);
++            c.fShift.add(c_centralShiftIndex, f_j);
++            c.fShift.add(t2, f_k);
++        }
++    }
++
++    // The 1-3 bond
++    if (dr2 != 0.0F)
++    {
++        if (c_calcEner)
++        {
++            vtot += vbond;
++        }
++        fbond *= rsqrt(dr2);
++        const float3 fik = fbond * r_ik;
++        f_i += fik;
++        f_k -= fik;
++
++        if (c_calcVir && ki != c_centralShiftIndex)
++        {
++            c.fShift.add(ki, fik);
++            c.fShift.add(c_centralShiftIndex, -fik);
++        }
++    }
++
++    if ((cos_theta2 < 1.0F) || (dr2 != 0.0F))
++    {
++        addForce(c.f, f_i, ai, c.localId);
++        addForce(c.f, f_k, ak, c.localId);
++    }
++    if (cos_theta2 < 1.0F)
++    {
++        addForce(c.f, f_j, aj, c.localId);
++    }
++}
++
++static float dihAngle(const thread Context& c,
++                      float4                xi,
++                      float4                xj,
++                      float4                xk,
++                      float4                xl,
++                      thread float3&        r_ij,
++                      thread float3&        r_kj,
++                      thread float3&        r_kl,
++                      thread float3&        m,
++                      thread float3&        n,
++                      thread int&           t1,
++                      thread int&           t2)
++{
++    t1 = pbcDxAiuc(c.pbc, xi, xj, r_ij);
++    t2 = pbcDxAiuc(c.pbc, xk, xj, r_kj);
++    pbcDxAiuc(c.pbc, xk, xl, r_kl);
++
++    m = cross(r_ij, r_kj);
++    n = cross(r_kj, r_kl);
++
++    const float phi  = vecAngle(m, n);
++    const float sign = (dot(r_ij, n) < 0.0F) ? -1.0F : 1.0F;
++    return sign * phi;
++}
++
++// Returns -sin(phi) and sets cosval to cos(phi) (as dih_angle_gpu_sincos)
++static float dihAngleSinCos(const thread Context& c,
++                            float4                xi,
++                            float4                xj,
++                            float4                xk,
++                            float4                xl,
++                            thread float3&        r_ij,
++                            thread float3&        r_kj,
++                            thread float3&        r_kl,
++                            thread float3&        m,
++                            thread float3&        n,
++                            thread int&           t1,
++                            thread int&           t2,
++                            thread float&         cosval)
++{
++    t1 = pbcDxAiuc(c.pbc, xi, xj, r_ij);
++    t2 = pbcDxAiuc(c.pbc, xk, xj, r_kj);
++    pbcDxAiuc(c.pbc, xk, xl, r_kl);
++
++    m = cross(r_ij, r_kj);
++    n = cross(r_kj, r_kl);
++
++    const float3 w      = cross(m, n);
++    const float  wlen   = length(w);
++    const float  s      = dot(m, n);
++    const float  mnInv  = rsqrt(dot(m, m) * dot(n, n));
++    cosval              = s * mnInv;
++    const float  sinval = wlen * mnInv;
++    const float  sign   = (dot(r_ij, n) < 0.0F) ? -1.0F : 1.0F;
++    return sign * sinval;
++}
++
++static void dihForceUpdate(const thread Context& c,
++                           int                   i,
++                           int                   j,
++                           int                   k,
++                           int                   l,
++                           float                 ddphi,
++                           float3                r_ij,
++                           float3                r_kj,
++                           float3                r_kl,
++                           float3                m,
++                           float3                n,
++                           int                   t1,
++                           int                   t2)
++{
++    const float iprm  = dot(m, m);
++    const float iprn  = dot(n, n);
++    const float nrkj2 = dot(r_kj, r_kj);
++    const float toler = nrkj2 * c_realEps;
++    if ((iprm > toler) && (iprn > toler))
++    {
++        const float  nrkj_1 = rsqrt(nrkj2);
++        const float  nrkj_2 = nrkj_1 * nrkj_1;
++        const float  nrkj   = nrkj2 * nrkj_1;
++        const float  a      = -ddphi * nrkj / iprm;
++        const float3 f_i    = a * m;
++        const float  b      = ddphi * nrkj / iprn;
++        const float3 f_l    = b * n;
++        const float  p      = dot(r_ij, r_kj) * nrkj_2;
++        const float  q      = dot(r_kl, r_kj) * nrkj_2;
++        const float3 svec   = p * f_i - q * f_l;
++        const float3 f_j    = f_i - svec;
++        const float3 f_k    = f_l + svec;
++
++        addForce(c.f, f_i, i, c.localId);
++        addForce(c.f, -f_j, j, c.localId);
++        addForce(c.f, -f_k, k, c.localId);
++        addForce(c.f, f_l, l, c.localId);
++
++        if (c_calcVir)
++        {
++            float3    dx_jl;
++            const int t3 = pbcDxAiuc(c.pbc, c.xq[l], c.xq[j], dx_jl);
++
++            c.fShift.add(t1, f_i);
++            c.fShift.add(c_centralShiftIndex, -f_j);
++            c.fShift.add(t2, -f_k);
++            c.fShift.add(t3, f_l);
++        }
++    }
++}
++
++static void pdihs(const thread Context& c, int i, thread float& vtot)
++{
++    const int type = c.iatoms[5 * i];
++    const int ai   = c.iatoms[5 * i + 1];
++    const int aj   = c.iatoms[5 * i + 2];
++    const int ak   = c.iatoms[5 * i + 3];
++    const int al   = c.iatoms[5 * i + 4];
++
++    float3      r_ij, r_kj, r_kl, m, n;
++    int         t1, t2;
++    const float phi = dihAngle(c, c.xq[ai], c.xq[aj], c.xq[ak], c.xq[al], r_ij, r_kj, r_kl, m, n, t1, t2);
++
++    const IParams p     = c.params(type);
++    const int     mult  = p.pdihs_mult();
++    const float   mdphi = mult * phi - p.pdihs_phiA() * c_deg2RadF;
++    const float   ddphi = -p.pdihs_cpA() * mult * sin(mdphi);
++    if (c_calcEner)
++    {
++        vtot += p.pdihs_cpA() * (1.0F + cos(mdphi));
++    }
++
++    dihForceUpdate(c, ai, aj, ak, al, ddphi, r_ij, r_kj, r_kl, m, n, t1, t2);
++}
++
++static void rbdihs(const thread Context& c, int i, thread float& vtot)
++{
++    const int type = c.iatoms[5 * i];
++    const int ai   = c.iatoms[5 * i + 1];
++    const int aj   = c.iatoms[5 * i + 2];
++    const int ak   = c.iatoms[5 * i + 3];
++    const int al   = c.iatoms[5 * i + 4];
++
++    float3      r_ij, r_kj, r_kl, m, n;
++    int         t1, t2;
++    float       cos_phi;
++    const float negative_sin_phi =
++            dihAngleSinCos(c, c.xq[ai], c.xq[aj], c.xq[ak], c.xq[al], r_ij, r_kj, r_kl, m, n, t1, t2, cos_phi);
++    // Change to polymer convention
++    cos_phi = -cos_phi;
++
++    const IParams p = c.params(type);
++
++    // Energy and derivative from the cosine powers
++    float v      = p.rbdihs_rbcA(0);
++    float ddphi  = 0.0F;
++    float cosfac = 1.0F;
++    for (int j = 1; j < c_nrRbDihs; j++)
++    {
++        const float rbp = p.rbdihs_rbcA(j);
++        ddphi += float(j) * rbp * cosfac;
++        cosfac *= cos_phi;
++        if (c_calcEner)
++        {
++            v += cosfac * rbp;
++        }
++    }
++    ddphi = ddphi * negative_sin_phi;
++
++    dihForceUpdate(c, ai, aj, ak, al, ddphi, r_ij, r_kj, r_kl, m, n, t1, t2);
++    if (c_calcEner)
++    {
++        vtot += v;
++    }
++}
++
++static inline float wrapAngle(float a)
++{
++    constexpr float c_twoPi = 2.0F * c_Pi;
++    if (a >= c_Pi)
++    {
++        return a - c_twoPi;
++    }
++    else if (a < -c_Pi)
++    {
++        return a + c_twoPi;
++    }
++    return a;
++}
++
++static void idihs(const thread Context& c, int i, thread float& vtot)
++{
++    const int type = c.iatoms[5 * i];
++    const int ai   = c.iatoms[5 * i + 1];
++    const int aj   = c.iatoms[5 * i + 2];
++    const int ak   = c.iatoms[5 * i + 3];
++    const int al   = c.iatoms[5 * i + 4];
++
++    float3      r_ij, r_kj, r_kl, m, n;
++    int         t1, t2;
++    const float phi = dihAngle(c, c.xq[ai], c.xq[aj], c.xq[ak], c.xq[al], r_ij, r_kj, r_kl, m, n, t1, t2);
++
++    const IParams p    = c.params(type);
++    const float   kA   = p.harmonic_krA();
++    const float   phi0 = p.harmonic_rA() * c_deg2RadF;
++
++    // phi can jump if phi0 is close to Pi/-Pi; keep phi - phi0 in [-Pi, Pi)
++    const float dp    = wrapAngle(phi - phi0);
++    const float ddphi = -kA * dp;
++
++    dihForceUpdate(c, ai, aj, ak, al, -ddphi, r_ij, r_kj, r_kl, m, n, t1, t2);
++    if (c_calcEner)
++    {
++        vtot += -0.5F * ddphi * dp;
++    }
++}
++
++static void pairs(const thread Context& c, int i, float scaleFactor, thread float& vtot, thread float& vtotElec)
++{
++    const int type = c.iatoms[3 * i];
++    const int ai   = c.iatoms[3 * i + 1];
++    const int aj   = c.iatoms[3 * i + 2];
++
++    const float4  xi  = c.xq[ai];
++    const float4  xj  = c.xq[aj];
++    const float   qq  = xi.w * xj.w;
++    const IParams p   = c.params(type);
++    const float   c6  = p.lj14_c6A();
++    const float   c12 = p.lj14_c12A();
++
++    float3    dr;
++    const int fshiftIndex = pbcDxAiuc(c.pbc, xi, xj, dr);
++
++    const float r2    = dot(dr, dr);
++    const float rinv  = rsqrt(r2);
++    const float rinv2 = rinv * rinv;
++    const float rinv6 = rinv2 * rinv2 * rinv2;
++
++    // Coulomb force * r, plus LJ force * r
++    const float velec = scaleFactor * qq * rinv;
++    const float fr    = (12.0F * c12 * rinv6 - 6.0F * c6) * rinv6 + velec;
++
++    const float3 f = fr * rinv2 * dr;
++
++    addForce(c.f, f, ai, c.localId);
++    addForce(c.f, -f, aj, c.localId);
++
++    if (c_calcVir && fshiftIndex != c_centralShiftIndex)
++    {
++        c.fShift.add(fshiftIndex, f);
++        c.fShift.add(c_centralShiftIndex, -f);
++    }
++
++    if (c_calcEner)
++    {
++        vtot += (c12 * rinv6 - c6) * rinv6;
++        vtotElec += velec;
++    }
++}
++
++kernel void bondedKernel(constant BondedParams& kp [[buffer(0)]],
++                         const device float*    gm_iparams [[buffer(1)]],
++                         device float*          gm_vTot [[buffer(2)]],
++                         const device int*      gm_iatoms0 [[buffer(3)]],
++                         const device int*      gm_iatoms1 [[buffer(4)]],
++                         const device int*      gm_iatoms2 [[buffer(5)]],
++                         const device int*      gm_iatoms3 [[buffer(6)]],
++                         const device int*      gm_iatoms4 [[buffer(7)]],
++                         const device int*      gm_iatoms5 [[buffer(8)]],
++                         const device int*      gm_iatoms6 [[buffer(9)]],
++                         const device int*      gm_iatoms7 [[buffer(10)]],
++                         const device float4*   gm_xq [[buffer(11)]],
++                         device float*          gm_f [[buffer(12)]],
++                         device float*          gm_fShift [[buffer(13)]],
++                         uint                   threadIndex [[thread_position_in_grid]],
++                         uint                   localId [[thread_position_in_threadgroup]],
++                         uint                   simdLane [[thread_index_in_simdgroup]])
++{
++    threadgroup atomic_uint sm_fShift[3 * c_numShiftVectors];
++
++    const int tid = int(threadIndex);
++
++    if (c_calcVir)
++    {
++        if (localId < 3 * c_numShiftVectors)
++        {
++            atomic_store_explicit(&sm_fShift[localId], as_type<uint>(0.0F), memory_order_relaxed);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const device int* const iatomsOfType[c_numFTypesOnGpu] = { gm_iatoms0, gm_iatoms1, gm_iatoms2,
++                                                               gm_iatoms3, gm_iatoms4, gm_iatoms5,
++                                                               gm_iatoms6, gm_iatoms7 };
++
++    float vtot     = 0.0F;
++    float vtotElec = 0.0F; // LJ-14 only
++    int   fType    = -1;
++
++    for (int j = 0; j < c_numFTypesOnGpu; j++)
++    {
++        if (tid >= kp.fTypeRangeStart[j] && tid <= kp.fTypeRangeEnd[j])
++        {
++            fType            = j;
++            const int fTypeTid = tid - kp.fTypeRangeStart[j];
++            if (fTypeTid >= kp.numFTypeBonds[j])
++            {
++                break;
++            }
++            Context c;
++            c.iatoms        = iatomsOfType[j];
++            c.iparams       = gm_iparams;
++            c.iparamsStride = kp.iparamsStride;
++            c.xq            = gm_xq;
++            c.f             = gm_f;
++            c.fShift        = ShiftForces{ sm_fShift };
++            c.pbc           = kp.pbcAiuc;
++            c.localId       = int(localId);
++
++            switch (j)
++            {
++                case Bonds: bonds(c, fTypeTid, vtot); break;
++                case Angles: angles(c, fTypeTid, vtot); break;
++                case UreyBradley: ureyBradley(c, fTypeTid, vtot); break;
++                case ProperDihedrals:
++                case PeriodicImproperDihedrals: pdihs(c, fTypeTid, vtot); break;
++                case RyckaertBellemans: rbdihs(c, fTypeTid, vtot); break;
++                case ImproperDihedrals: idihs(c, fTypeTid, vtot); break;
++                case LennardJones14:
++                    pairs(c, fTypeTid, kp.electrostaticsScaleFactor, vtot, vtotElec);
++                    break;
++                default: break;
++            }
++            break;
++        }
++    }
++
++    /* Type ranges are whole SIMD-groups, so all lanes of a SIMD-group share
++     * fType and take the same branch here. */
++    if (c_calcEner && fType >= 0)
++    {
++        const float sum = simd_sum(vtot);
++        if (fType == LennardJones14)
++        {
++            const float sumElec = simd_sum(vtotElec);
++            if (simdLane == 0)
++            {
++                atomic_fetch_add_explicit(
++                        reinterpret_cast<device atomic_float*>(gm_vTot + kp.vTotCoulomb14Index),
++                        sumElec,
++                        memory_order_relaxed);
++            }
++        }
++        if (simdLane == 0)
++        {
++            atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(gm_vTot + kp.vTotIndex[fType]),
++                                      sum,
++                                      memory_order_relaxed);
++        }
++    }
++
++    if (c_calcVir)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (localId < 3 * c_numShiftVectors)
++        {
++            const float v = as_type<float>(atomic_load_explicit(&sm_fShift[localId], memory_order_relaxed));
++            if (v != 0.0F)
++            {
++                atomic_fetch_add_explicit(
++                        reinterpret_cast<device atomic_float*>(gm_fShift + localId), v, memory_order_relaxed);
++            }
++        }
++    }
++}
