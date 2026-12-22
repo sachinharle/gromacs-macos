@@ -50,8 +50,13 @@ jobs:
         run: brew install ninja libomp fftw hwloc
       - name: Apply patches
         run: scripts/apply-patches.sh
-      - name: Build and install
-        run: scripts/build.sh --metal
+      - name: Build, unit tests and install
+        run: scripts/build.sh --metal --tests
+      # Hosted runners expose only an "Apple Paravirtual device", which the backend
+      # rejects, so the GPU cases skip here and these check the Metal build's CPU
+      # paths and its fallback when no usable GPU is present.
+      - name: mdrun integration tests
+        run: ctest --test-dir build/gromacs-mixed-metal -j 3 -L IntegrationTest --output-on-failure
       - name: Validate non-bonded and PME against the CPU (skips without a compatible Metal GPU)
         run: |
           install-metal/bin/gmx --version | grep -E "GPU support|NBNxM|GPU FFT"

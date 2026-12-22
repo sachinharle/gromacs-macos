@@ -32,6 +32,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 3 | PME on the GPU: spline/spread, solve and gather kernels, and a 3D FFT | `patches/` | **done**: `mdrun -pme gpu` runs all of PME on the GPU, with a built-in Metal FFT instead of VkFFT |
 | 4 | GPU update and constraints (LINCS/SETTLE), bonded interactions, GPU-resident steps | `patches/` | **done**: `mdrun -update gpu` keeps the state on the GPU between search steps; `-bonded gpu` runs every bonded type the GPU path supports |
 | 5 | GPU performance: profile the step, remove scheduling bubbles, faster FFT | `patches/` | **done**: one command queue for all streams and a paired real-to-complex FFT; 16% faster at 97k atoms, 42% at 12k |
+| 6 | Test coverage: the full GROMACS test suite on the Metal build, tests in CI | `.github/`, `scripts/` | **done**: all 104 test binaries pass on the GPU; CI builds and runs them |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -39,8 +40,9 @@ In phase 4, these GROMACS unit tests pass in a clean Metal build of the
 patch series: `mdlib-test` (1042), `listed_forces-test` (132),
 `ewald-test` (468), `fft-test` (17), `nbnxm-test` (189) and `gpu_utils-test`
 (88). The leap-frog, LINCS, SETTLE, PME and FFT tests include runs on the
-GPU. The rest of the unit tests and the regression tests have not been run
-against the Metal build yet.
+GPU. Phase 6 runs the whole unit and integration test suite on the Metal
+build (see below). The regression tests (the separate `regressiontests`
+package) have not been run against it yet.
 
 ## Phase 0 details
 
@@ -546,4 +548,48 @@ T-coupling groups) gains little. It has not been profiled yet.
 These are 6-thread numbers on a busy machine, so they are not comparable
 with the 14-thread tables of earlier phases. Compare the columns within
 this table.
+
+## Phase 6 details
+
+Phase 6 runs the whole GROMACS test suite against the Metal build and
+puts it in CI. It changes no GROMACS code, so the patch series is still
+`0001`–`0011`.
+
+**The full suite on an M4 Pro.** `ctest` in a Metal build with
+`GMX_BUILD_UNITTESTS=ON` registers 104 test binaries: unit tests, the mdrun
+integration tests and the thread-MPI tests. All 104 pass, in about 50
+seconds. Across them 6,326 test cases run and 833 are skipped. The mdrun
+integration tests use the GPU: their runs report "1 GPU selected for this
+run", with the PP and PME tasks on GPU 0.
+
+Every skip is an upstream limit of the build or the feature, the same on
+other GPUs or in the same CPU build. None is specific to Metal. (A
+skipped case can give more than one reason, so the rows add up to more
+than 833.)
+
+| Skip reason | Cases |
+|---|---|
+| PME on the GPU: only interpolation order 4, no LJ-PME | 216 |
+| No 2xNN SIMD kernels on ARM NEON | 127 |
+| CPU PME solve does not do XYZ grid ordering | 96 |
+| Invalid domain-decomposition test configurations | 76 |
+| Plain-C reference kernel: no analytical Ewald, no combination rules | 132 |
+| FMM not configured | 84 |
+| GPU-aware MPI or separate PME ranks not available in a thread-MPI build | 92 |
+| Listed-forces types that grompp does not convert | 40 |
+
+Not run yet: the regression tests (the separate `regressiontests-2026.4`
+package from ftp.gromacs.org), and the tests of an MPI build.
+
+**CI.** The "GROMACS (Metal GPU backend)" job now builds with
+`scripts/build.sh --metal --tests`, which also runs the quick unit tests,
+and then runs the mdrun integration tests. GitHub's macOS runners expose
+only an "Apple Paravirtual device", and the backend reports it as
+incompatible. So in CI the GPU cases skip, as `validate-metal.sh` does
+there. The job still checks that the Metal build compiles its tests, that
+its CPU paths are correct, and that mdrun falls back cleanly when no usable
+GPU is present. Locally, with `GMX_DISABLE_GPU_DETECTION=1` to get the same
+situation, the 53 quick unit tests and the 30 integration tests pass.
+Testing on the GPU itself still needs an Apple Silicon machine with a real
+GPU, such as a self-hosted runner.
 
