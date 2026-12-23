@@ -35,6 +35,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 6 | Test coverage: the full GROMACS test suite on the Metal build, tests in CI | `.github/`, `scripts/` | **done**: all 104 test binaries pass on the GPU; CI builds and runs them |
 | 7 | Free-energy non-bonded kernels on the GPU (`-nbfe gpu`) | `patches/` | **done**: perturbed pairs, their energies, dV/dλ and foreign-λ energies on the GPU; the kernel is 7.5× faster than the CPU one on 6 threads |
 | 8 | Large-grid FFT speed: grid sizes with odd prime factors | `patches/` | **done**: symmetric radix-11 and radix-13 butterflies; the 3D FFT is 3.1× faster at 104³ and 2.1× at 88³, and the 104³ FEP run 23% faster |
+| 9 | Non-bonded kernel speed | `docs/` | **done, no code change**: profiled the cluster-pair kernel and tried eight changes; none was faster, so the kernel is unchanged (findings below) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -779,3 +780,83 @@ In `mdrun` (6 OpenMP threads, `-notunepme`, all of PME on the GPU), the
 (12k waters) and 100³ (lysozyme), have no factor 11 or 13, so their FFT
 code is unchanged. The two water systems ran within the noise of the old
 kernel.
+
+## Phase 9 details
+
+Phase 9 profiled the non-bonded cluster-pair kernel. After phase 8 it is the
+largest GPU cost per step: about 0.97 ms of the 2 ms step at 97k waters, and
+0.93 ms for solvated lysozyme (102k atoms). The phase ends
+without a code change, because no change that kept the forces right made the
+kernel faster. This section records what was measured, so later work can
+start from it.
+
+**Method.** Kernel variants were loaded from a file through a temporary hook
+and timed with the `GMX_METAL_TRACE` command-buffer trace. The time is the
+median GPU time of the kernel in all-GPU runs (`-nb gpu -pme gpu -update
+gpu`, `-notunepme`), taking the best of two interleaved rounds. Two
+identical kernels timed this way agreed to 1% for 97k waters and lysozyme,
+and to about 10% for 12k waters. With PME on the CPU instead, the GPU sat
+idle between steps, clocked down, and two identical kernels differed by 16%.
+
+**How busy the kernel is.** By GROMACS's own flop count, the 97k-water
+kernel does 93 million pair interactions per step and runs at about
+6 TFLOP/s. Work was added to the kernel, without changing the forces, to
+see what each part costs:
+
+| Added work | Kernel time |
+|---|---|
+| A second set of j-force atomic adds (add 2f, then −f) | +2.5% |
+| A second evaluation of the Ewald correction polynomial | +13–15% |
+
+The atomics are mostly hidden behind arithmetic; the Ewald correction is
+about an eighth of the kernel.
+
+**Variants tried** (kernel time relative to the unchanged kernel; above 1 is
+faster):
+
+| Change | 97k waters | Lysozyme |
+|---|---|---|
+| Tabulated Ewald correction (upstream's `coulomb_tab`, linear interpolation) | 0.95 | 0.99 |
+| LJ parameter table instead of the Lorentz-Berthelot rule (`GMX_NO_LJ_COMB_RULE`) | 0.95 | 0.99 |
+| i-cluster coordinates and LJ parameters in registers, not threadgroup memory | 0.90 | 0.92 |
+| Fast reciprocal in the Ewald correction | 0.99 | 1.00 |
+| x, y and z atomic adds spread over lanes (one instruction instead of three) | 0.99 | 1.00 |
+| 2 super-clusters per threadgroup (128 threads) | 1.00 | 1.00 |
+| 4 super-clusters per threadgroup (256 threads) | 0.94 | 0.98 |
+| Fixed-point force sums with 32-bit integer atomics (two words per component)¹ | 0.88 | 0.87 |
+
+¹ Timed against the previous build, since it changes the host code too.
+
+The fixed-point version cost 9% and 15% in ns/day for the two systems, and
+17% for 12k waters. It passed `scripts/validate-metal.sh`, and it had one
+property the float kernel lacks. Three runs of the same step gave bitwise
+identical forces (a reaction-field water box, no PME), while the float
+atomics gave different forces on every run. A reproducible mode could be
+built on it, at that cost. Upstream refuses `mdrun -reprod` with GPU
+non-bonded interactions.
+
+The pipeline of each flavour can run 1024 threads per threadgroup, and
+Instruments recorded no register spills. So neither register pressure nor
+threadgroups per core limit the kernel.
+
+**A pitfall.** The first estimates came from variants that *removed* work:
+no j-force atomics, no Ewald correction, or integer adds of garbage values.
+These suggested 1.3–1.5× speedups. They were wrong. With wrong forces, the
+system heats up within a few dozen steps, the rolling pruning drops most
+pairs, and the kernel gets fast for that reason alone. A fixed-point kernel
+built on that estimate turned out slower. Only variants that keep the forces
+correct, as in the tables above, give usable numbers.
+
+**Pruning interval.** Setting the dynamic-pruning interval
+(`GMX_NSTLIST_DYNAMICPRUNING`) to 2, 4, 6 or 15 steps, against upstream's
+choice of 10, changed ns/day by no more than the ±4% run-to-run noise of
+this machine. 97k waters leaned towards less frequent pruning (93 against
+86 ns/day at 15 steps), and lysozyme did not. Settling this would take
+longer runs on an idle machine.
+
+**What is left.** Finding where the time goes would need the GPU's
+performance counters (ALU and memory-unit utilization). The default
+Instruments counter set records only the ray-tracing unit; a custom counter
+template would be the next step. The pair list itself (8×8 cluster pairs,
+pruned per cluster pair) is upstream's design, so a gain beyond that would
+need a different list layout.
