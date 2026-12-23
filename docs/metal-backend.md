@@ -34,6 +34,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 5 | GPU performance: profile the step, remove scheduling bubbles, faster FFT | `patches/` | **done**: one command queue for all streams and a paired real-to-complex FFT; 16% faster at 97k atoms, 42% at 12k |
 | 6 | Test coverage: the full GROMACS test suite on the Metal build, tests in CI | `.github/`, `scripts/` | **done**: all 104 test binaries pass on the GPU; CI builds and runs them |
 | 7 | Free-energy non-bonded kernels on the GPU (`-nbfe gpu`) | `patches/` | **done**: perturbed pairs, their energies, dV/dλ and foreign-λ energies on the GPU; the kernel is 7.5× faster than the CPU one on 6 threads |
+| 8 | Large-grid FFT speed: grid sizes with odd prime factors | `patches/` | **done**: symmetric radix-11 and radix-13 butterflies; the 3D FFT is 3.1× faster at 104³ and 2.1× at 88³, and the 104³ FEP run 23% faster |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -700,3 +701,81 @@ is 12 nm), and its two FFTs take 1.7 ms per step, ten times the
 free-energy kernel. Moving the free-energy work onto the GPU then adds GPU
 time without shortening the step. The FFT at this size is the obvious next
 target for performance.
+
+## Phase 8 details
+
+Phase 8 speeds up the built-in Metal FFT for PME grids whose sizes have
+large odd prime factors. Those grids were the slow case left by phase 7:
+the 104³ grid of the free-energy test took 1.7 ms per step in its two
+FFTs.
+
+**Profiling.** A standalone benchmark timed the 3D FFT from the
+`GMX_METAL_TRACE` command-buffer trace. Launch overhead is not the issue:
+the GPU is idle for 0.5 µs between transforms. Sizes made of factors 2
+and 4 ran at 170–195 GB/s, close to the memory bandwidth of the M4 Pro
+(about 273 GB/s peak). Sizes with a factor 11 or 13 did not:
+
+| Grid | Factors | GPU time per 3D FFT | Effective bandwidth |
+|---|---|---|---|
+| 96³ | 4·4·2·3 | 124 µs | 168 GB/s |
+| 128³ | 4·4·4·2 | 256 µs | 196 GB/s |
+| 88³ | 4·2·11 | 198 µs | 84 GB/s |
+| 104³ | 4·2·13 | 421 µs | 65 GB/s |
+
+Timing each pass on its own showed the cause. At 104³ all three passes took
+about 140 µs, including the contiguous z pass, so the time went into
+computation, not memory access. The odd-prime Stockham stages were a direct
+R-point DFT: (R−1)² complex multiplies per butterfly, with the twiddle
+factors loaded from device memory.
+
+**The change.** Radix 11 and 13 now use a symmetric butterfly. Inputs r
+and R−r are paired, a_r = v_r + v_{R−r} and b_r = v_r − v_{R−r}. Outputs
+X_k and X_{R−k} then share Σ a_r cos(2πrk/R) and differ only in the sign of
+i Σ b_r sin(2πrk/R). That takes a quarter of the real multiplies. The
+coefficients are written as literals: R and m are compile-time constants
+in the kernel, so the `switch` in `rootOfUnity()` folds away. A
+program-scope `constant` table of the same values did not fold. It slowed
+every size, even the radix-2 and radix-4 ones, and was dropped.
+
+The same butterfly also made the radix-3, 5 and 7 stages faster: the 84³
+FFT ran 1.5× faster. But in `mdrun` with 12k waters (a 42³ grid, 2·3·7),
+the run was 10% slower. The FFT itself was faster there too. The
+non-bonded kernel, which runs on the GPU at the same time, took 30% longer.
+This was repeated with the run order varied, and with an unchanged kernel
+as a control. The cause was not tracked further, so radix 3, 5 and 7 keep
+the direct DFT.
+
+**Accuracy.** The benchmark compares the forward transform of random data
+with a double-precision DFT at 17 wave vectors. On every grid tested
+(9×10×13 up to 143×22×26 and 104³), the largest error is about 1.3×10⁻⁷ of
+the largest coefficient, as before. The round trip still returns the input
+to 6–7×10⁻⁷. The 42³ water run gives identical step-0 energies with the
+old and new kernels. All 104 test binaries pass, `fft-test` included.
+
+**Performance.** GPU time per 3D FFT (10th percentile of 300 transforms,
+M4 Pro):
+
+| Grid | Before | After | |
+|---|---|---|---|
+| 48³ | 24.3 µs | 24.3 µs | 1.00× |
+| 64³ | 38.8 µs | 38.8 µs | 1.00× |
+| 84³ | 120.0 µs | 119.1 µs | 1.01× |
+| 88³ | 198.4 µs | 93.1 µs | 2.13× |
+| 96³ | 123.5 µs | 123.6 µs | 1.00× |
+| 100³ | 118.9 µs | 118.9 µs | 1.00× |
+| 104³ | 421.1 µs | 134.5 µs | 3.13× |
+| 108³ | 174.6 µs | 169.4 µs | 1.03× |
+| 112³ | 236.1 µs | 233.8 µs | 1.01× |
+| 120³ | 229.0 µs | 218.9 µs | 1.05× |
+| 128³ | 256.2 µs | 237.4 µs | 1.08× |
+| 144³ | 417.4 µs | 356.5 µs | 1.17× |
+
+The gains at 120³ to 144³ were measured but not explained: those sizes have
+no factor 11 or 13, and their kernel code did not change.
+
+In `mdrun` (6 OpenMP threads, `-notunepme`, all of PME on the GPU), the
+104³ free-energy system with SD (2 fs, `-nbfe gpu`) went from 33.9 to
+41.6 ns/day (1.23×). The other benchmark grids, 84³ (97k waters), 42³
+(12k waters) and 100³ (lysozyme), have no factor 11 or 13, so their FFT
+code is unchanged. The two water systems ran within the noise of the old
+kernel.

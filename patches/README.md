@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 7)
+## Current series: the Metal GPU backend (phase 8)
 
 | Patch | Contents |
 |---|---|
@@ -32,6 +32,7 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0011` | `fft/`: paired real lines in the real-to-complex and complex-to-real passes; one specialized pipeline per pass |
 | `0012` | `nbnxm/`: MSL free-energy kernels (perturbed pairs and foreign λ) and their launcher; the A/B charge and LJ parameter upload for Metal |
 | `0013` | `gpu_utils/`, `taskassignment/`: `NonbondedFE` capability for Metal, so `mdrun -nbfe gpu` works; refuses LJ-PME and `delta-lambda` with Metal |
+| `0014` | `fft/`: symmetric radix-11 and radix-13 butterflies with literal coefficients in the Metal FFT |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.
