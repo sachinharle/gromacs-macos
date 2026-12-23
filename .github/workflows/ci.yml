@@ -6,58 +6,54 @@ on:
   pull_request:
   workflow_dispatch:
 
-jobs:
-  metal:
-    name: Metal backend
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        run: |
-          cmake -S metal -B build/metal -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/metal -j
-      - name: Test (skips if the runner exposes no Metal device)
-        run: ctest --test-dir build/metal --output-on-failure -V
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
-  gromacs:
-    name: GROMACS (Apple Silicon, CPU)
+jobs:
+  # One job, not three: hosted macOS arm64 runners are often short, and GitHub
+  # cancels a job that gets no runner within 15 minutes. With three jobs per
+  # run, usually only one got a runner. Steps run in order, so a failure in an
+  # early step skips the later ones.
+  macos:
+    name: macOS (Apple Silicon)
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
+
+      # --- the standalone Metal backend (metal/) ---
+      - name: "Metal backend: build"
+        run: |
+          cmake -S metal -B build/metal -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/metal -j
+      - name: "Metal backend: test (skips if the runner exposes no Metal device)"
+        run: ctest --test-dir build/metal --output-on-failure -V
+
+      # --- GROMACS, patched ---
       - name: Dependencies
         run: brew install ninja libomp fftw hwloc
       - name: Apply patches
         run: scripts/apply-patches.sh
-      - name: Build and install
+
+      - name: "GROMACS CPU: build and install"
         run: scripts/build.sh --prefix "$PWD/install"
-      - name: Smoke test
+      - name: "GROMACS CPU: smoke test"
         run: |
           install/bin/gmx --version
           scripts/bench.sh --size 1
 
-  gromacs-metal:
-    name: GROMACS (Metal GPU backend)
-    runs-on: macos-15
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - name: Dependencies
-        run: brew install ninja libomp fftw hwloc
-      - name: Apply patches
-        run: scripts/apply-patches.sh
-      - name: Build, unit tests and install
+      - name: "GROMACS Metal: build, unit tests and install"
         run: scripts/build.sh --metal --tests
       # Hosted runners expose only an "Apple Paravirtual device", which the backend
       # rejects, so the GPU cases skip here and these check the Metal build's CPU
       # paths and its fallback when no usable GPU is present.
-      - name: mdrun integration tests
+      - name: "GROMACS Metal: mdrun integration tests"
         run: ctest --test-dir build/gromacs-mixed-metal -j 3 -L IntegrationTest --output-on-failure
-      - name: Validate non-bonded and PME against the CPU (skips without a compatible Metal GPU)
+      - name: "GROMACS Metal: validate against the CPU build (skips without a compatible Metal GPU)"
         run: |
           install-metal/bin/gmx --version | grep -E "GPU support|NBNxM|GPU FFT"
           scripts/validate-metal.sh || [ $? -eq 77 ]
