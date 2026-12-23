@@ -37,6 +37,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 8 | Large-grid FFT speed: grid sizes with odd prime factors | `patches/` | **done**: symmetric radix-11 and radix-13 butterflies; the 3D FFT is 3.1× faster at 104³ and 2.1× at 88³, and the 104³ FEP run 23% faster |
 | 9 | Non-bonded kernel speed | `docs/` | **done, no code change**: profiled the cluster-pair kernel and tried eight changes; none was faster, so the kernel is unchanged (findings below) |
 | 10 | Reproducible non-bonded kernels | `nbnxm/`, `mdrun/`, `taskassignment/`, `scripts/` | **done**: `mdrun -reprod -nb gpu` gives bitwise-identical runs, 1.8–2.6× faster than `-reprod` with non-bonded on the CPU (patch `0015`) |
+| 11 | Reproducible PME | `ewald/`, `mdrun/`, `scripts/` | **done**: `-reprod` can run PME on the GPU too, 1.5–1.6× faster than phase 10's `-reprod` at 97k–102k atoms (patch `0016`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -895,7 +896,7 @@ mode, so the default kernel is unchanged.
   sums the shift-force slots per shift vector, in pair-list order. The last
   two run only on steps that need energies or the virial.
 
-**What stays on the CPU.** The other Metal GPU tasks (PME, bonded
+**What stays on the CPU.** (Phase 11 lets PME run on the GPU with `-reprod` too.) The other Metal GPU tasks (PME, bonded
 interactions, the update and the free-energy kernels) still add with float
 atomics. With `-reprod` they run on the CPU, where GROMACS's own `-reprod`
 rules apply, and setting `-pme`, `-bonded`, `-update` or `-nbfe` to `gpu`
@@ -946,3 +947,81 @@ thread count. Fixed point is not used to make results match other GPUs or
 the CPU, which sum in other orders. A run with more than one rank
 (`-ntmpi` > 1) also adds the non-local forces in fixed point, but that
 case has not been tested for reproducibility.
+
+## Phase 11 details
+
+Phase 11 extends phase 10's reproducible mode to PME. In phase 10, `-reprod`
+kept PME on the CPU, and the CPU half of the step set the speed. Now
+`-reprod -nb gpu` runs PME on the GPU too: with `-pme auto` (the default) for
+Coulomb PME, and with `-pme gpu` or `-pmefft cpu` when asked. Bonded
+interactions, the update and the free-energy non-bonded kernels still add
+with float atomics, so they stay on the CPU, and asking for them on the GPU
+is still an error.
+
+Of the PME kernels, two add with float atomics. Spreading adds each atom's
+charge to 64 grid points, and the solve kernel adds each threadgroup's
+energy and virial to 7 global values. Gather and the FFT have no atomics: each
+atom's force is summed by fixed lanes, and each FFT output by a fixed
+sequence of butterflies.
+
+- *Spreading* adds to a fixed-point grid. Each grid point is two 32-bit
+  integers, a high word in units of 2⁻¹⁶ and a low word in units of 2⁻³². A
+  value is scaled by 2¹⁶, which is exact, then split as
+  `hi = trunc(s)`, `lo = round((s − hi)·2¹⁶)`. Only the rounding of `lo` is
+  inexact, by at most 2⁻³³, which is finer than float precision for grid
+  values above about 10⁻³. The high word holds grid values up to 2¹⁵. The low word
+  would overflow only after 32,768 additions to one grid point in a step, and
+  a point gets one addition per atom whose 4×4×4 stencil covers it (about
+  ten in water at the usual 0.12 nm spacing).
+- *Conversion.* `pmeFixedGridToFloat` writes the fixed-point grid to the
+  float grid and zeroes it for the next step. It runs after spreading and
+  before anything reads the grid: the FFT, or the copy to the host when
+  `-pmefft cpu` runs the FFT on the CPU.
+- *Solve energy and virial.* With `-reprod`, each threadgroup of the solve
+  kernel writes its 7 sums to its own slot. `pmeReduceSolveSlots` then adds
+  the slots in a fixed order, in one threadgroup with a fixed tree.
+
+As in phase 10, a function constant selects the mode. `mdrun` sets it before
+the PME program is built, so the default kernels are unchanged.
+
+**Reproducibility.** Three runs each, comparing MD5s of the energy file
+(and of the final coordinates for the first):
+
+| System | PME | Energy file |
+|---|---|---|
+| 12k waters, 500 steps | all on the GPU, `-reprod` | identical ×3 (coordinates identical too) |
+| 12k waters, 500 steps | all on the GPU, float | 3 different |
+| 12k waters, 300 steps | spread and gather on the GPU, FFT on the CPU, `-reprod` | identical ×3 |
+| Perturbed charges (two grids), 300 steps | all on the GPU, `-reprod` | identical ×3 |
+
+**Validation.** `scripts/validate-metal.sh` has a new section, "-reprod,
+PME GPU". For the five flavours with Coulomb PME, it compares reciprocal
+energies over the trajectory, every atom's force and the pressure at step 0
+with the CPU. It then repeats the runs and requires identical bytes. All
+pass, and the accuracy is that of the float PME kernels: reciprocal energy
+within 5.8×10⁻⁶, RMS relative force within 2.2×10⁻⁶, and pressure within
+0.12 bar. Phase 10's `-reprod` section now pins `-pme cpu`, so it still
+checks the non-bonded kernels alone. Energies of the perturbed system match
+the float kernels to all printed digits. The 104 tests pass.
+
+**Speed** (ns/day; median of 3 runs of 2000 steps, `-ntomp 6`, `-notunepme`;
+M4 Pro). "Float" runs the same tasks on the GPU as `-reprod` does
+(`-nb gpu -pme gpu -bonded cpu -update cpu`):
+
+| System | Float | `-reprod`, PME on GPU | `-reprod`, PME on CPU (phase 10) |
+|---|---|---|---|
+| 12k waters | 111.8 | 95.5 (0.85×) | 95.3 |
+| 97k waters | 42.3 | 40.8 (0.96×) | 27.1 |
+| Lysozyme, 102k atoms | 35.6 | 34.9 (0.98×) | 21.6 |
+
+For the two large systems, `-reprod` is now 1.5× and 1.6× faster than in
+phase 10, and 3.8× faster than `-reprod` without a GPU (10.6 and 9.2 ns/day,
+from phase 10). For 12k waters, the CPU update limits the step, so moving
+PME changes nothing. The float run there varied from 100 to 114 ns/day, so
+its 0.85× is uncertain.
+
+**What is left.** A float run with everything on the GPU reaches
+66.7 ns/day for lysozyme, against 34.9 with `-reprod`. The gap is the
+update and the bonded interactions, which `-reprod` keeps on the CPU. The
+update kernels and the bonded kernel would need the same treatment:
+fixed-point sums where they add forces or virial with atomics.

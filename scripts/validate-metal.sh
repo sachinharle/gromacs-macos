@@ -10,7 +10,8 @@
 # electrostatics it then runs PME on the GPU too, and compares the reciprocal
 # energy, the pressure and every atom's force with the CPU. With -reprod (non-bonded
 # interactions on the GPU, summed in fixed point) it compares the same with the CPU
-# and checks that two identical runs give identical bytes. Then it checks bonded
+# and checks that two identical runs give identical bytes, first with PME on the
+# CPU, then with PME on the GPU (fixed-point spreading). Then it checks bonded
 # interactions on the GPU (-bonded gpu vs -bonded cpu, on solvated lysozyme with
 # three force fields: every bonded type the GPU does) and the GPU update (-update gpu
 # vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling). The reference runs use the CPU
@@ -182,8 +183,8 @@ printf '%-17s %12s %14s %14s %10s %10s  %s\n' "-reprod" "rel dLJ" "rel dCoul" "r
 for entry in "${FLAVOURS[@]}"; do
   IFS='|' read -r name top lines <<< "$entry"
   for r in 1 2; do
-    run "$name-rr$r.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rr$r" -nb gpu -reprod -ntmpi 1 -ntomp "$THREADS"
-    run "$name-pr$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pr$r" -nb gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    run "$name-rr$r.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rr$r" -nb gpu -pme cpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    run "$name-pr$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pr$r" -nb gpu -pme cpu -reprod -ntmpi 1 -ntomp "$THREADS"
   done
   grep -q "1 GPU selected" "$name-rr1.log" || { echo "$name: the -reprod run did not use the GPU" >&2; exit 1; }
   energies "$name-rr1.edr" "$name-rr1.xvg"; pressure "$name-pr1.edr" "$name-pr1.xvg"
@@ -202,6 +203,34 @@ for entry in "${FLAVOURS[@]}"; do
            'BEGIN { print (a <= et && b <= et && f <= ft && p <= pt && s == "yes") ? "ok" : "FAIL" }')
   [[ "$ok" == ok ]] || FAIL=1
   printf '%-17s %12s %14s %14s %10s %10s  %s\n' "$name" "$dlj" "$dc" "$df" "$dp" "$same" "$ok"
+done
+
+# --- -reprod with PME on the GPU: fixed-point spreading, fixed-order solve sums ------
+echo
+printf '%-17s %12s %14s %14s %10s %10s  %s\n' "-reprod, PME GPU" "rel dRecip" "rms rel dF" "dP (bar)" "" identical result
+for entry in "${FLAVOURS[@]}"; do
+  IFS='|' read -r name top lines <<< "$entry"
+  [[ "$lines" == *"coulombtype = PME"* && "$lines" != *"vdwtype = PME"* ]] || continue
+  for r in 1 2; do
+    run "$name-rq$r.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rq$r" -nb gpu -pme gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    run "$name-pq$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pq$r" -nb gpu -pme gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+  done
+  grep -q "PME tasks will do all aspects on the GPU" "$name-pq1.log" || { echo "$name: PME did not run on the GPU with -reprod" >&2; exit 1; }
+  recip "$name-rq1.edr" "$name-rq1-recip.xvg"; pressure "$name-pq1.edr" "$name-pq1.xvg"
+  forces "$name-pq1.trr" "$name-pq1-f.txt"; forces "$name-pq2.trr" "$name-pq2-f.txt"
+  drecip=$(paste "$name-rc-recip.xvg" "$name-rq1-recip.xvg" | awk '
+      function abs(v) { return v < 0 ? -v : v }
+      { a = abs($2-$4)/abs($2); if (a > m) m = a } END { printf "%.2e\n", m }')
+  df=$(paste "$name-pc-f.txt" "$name-pq1-f.txt" | awk '
+      { for (i = 1; i <= 3; i++) { d = $i - $(i+3); num += d*d; den += $i*$i } }
+      END { if (NR == 0 || den == 0) print "nan"; else printf "%.2e\n", sqrt(num/den) }')
+  dp=$(maxpdiff "$name-pc.xvg" "$name-pq1.xvg")
+  same=no
+  cmp -s "$name-rq1.edr" "$name-rq2.edr" && cmp -s "$name-pq1-f.txt" "$name-pq2-f.txt" && [[ -s "$name-pq1-f.txt" ]] && same=yes
+  ok=$(awk -v a="$drecip" -v f="$df" -v p="$dp" -v s="$same" -v et="$ETOL" -v ft="$FTOL" -v pt="$PTOL" \
+           'BEGIN { print (a <= et && f <= ft && p <= pt && s == "yes") ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s %10s %10s  %s\n' "$name" "$drecip" "$df" "$dp" "" "$same" "$ok"
 done
 
 # --- bonded interactions on the GPU: solvated lysozyme, three force fields ---------
