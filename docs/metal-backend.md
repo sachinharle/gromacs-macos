@@ -36,6 +36,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 7 | Free-energy non-bonded kernels on the GPU (`-nbfe gpu`) | `patches/` | **done**: perturbed pairs, their energies, dV/dλ and foreign-λ energies on the GPU; the kernel is 7.5× faster than the CPU one on 6 threads |
 | 8 | Large-grid FFT speed: grid sizes with odd prime factors | `patches/` | **done**: symmetric radix-11 and radix-13 butterflies; the 3D FFT is 3.1× faster at 104³ and 2.1× at 88³, and the 104³ FEP run 23% faster |
 | 9 | Non-bonded kernel speed | `docs/` | **done, no code change**: profiled the cluster-pair kernel and tried eight changes; none was faster, so the kernel is unchanged (findings below) |
+| 10 | Reproducible non-bonded kernels | `nbnxm/`, `mdrun/`, `taskassignment/`, `scripts/` | **done**: `mdrun -reprod -nb gpu` gives bitwise-identical runs, 1.8–2.6× faster than `-reprod` with non-bonded on the CPU (patch `0015`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -833,7 +834,7 @@ property the float kernel lacks. Three runs of the same step gave bitwise
 identical forces (a reaction-field water box, no PME), while the float
 atomics gave different forces on every run. A reproducible mode could be
 built on it, at that cost. Upstream refuses `mdrun -reprod` with GPU
-non-bonded interactions.
+non-bonded interactions. Phase 10 builds that mode, as an option.
 
 The pipeline of each flavour can run 1024 threads per threadgroup, and
 Instruments recorded no register spills. So neither register pressure nor
@@ -860,3 +861,88 @@ Instruments counter set records only the ray-tracing unit; a custom counter
 template would be the next step. The pair list itself (8×8 cluster pairs,
 pruned per cluster pair) is upstream's design, so a gain beyond that would
 need a different list layout.
+
+## Phase 10 details
+
+Phase 10 makes `mdrun -reprod` work with non-bonded interactions on the
+GPU. Upstream refuses that combination, because GPU kernels add forces with
+floating-point atomics. Floating-point addition is not associative, and the
+order in which threadgroups run differs from run to run, so the sums
+differ in the last bits. Over a few hundred steps those bits grow into
+visibly different trajectories. With `-reprod -nb gpu`, two identical runs
+on the same machine and build now give identical output, byte for byte.
+
+**How the kernel sums.** A function constant, `kReproducible`, selects the
+mode, so the default kernel is unchanged.
+
+- *Forces* are summed in fixed point. Each force component is two 32-bit
+  integers: a high word in kJ/mol/nm and a low word in units of
+  2⁻¹⁶ kJ/mol/nm. A value is split as `hi = trunc(v)`,
+  `lo = round((v − hi)·2¹⁶)`, which is exact in float up to the rounding of
+  `lo`, and both words are added with integer atomics. Integer sums do not
+  depend on the order of the additions. Each addition is rounded to
+  2⁻¹⁷ kJ/mol/nm, far below the float error of the force itself. The low
+  word cannot overflow unless one component gets more than 32,768 additions
+  per step (it gets about a hundred), and the high word covers forces up to
+  2³¹ kJ/mol/nm. The two words are kept apart rather than carried, so an
+  addition is two independent atomics.
+- *Energies and shift forces* (the virial) are not summed with atomics at
+  all. Each SIMD-group writes its values to its own slot.
+- *Three helper kernels* run after the non-bonded kernel, in the same command
+  buffer. `nbnxm_fixed_to_f` adds the fixed-point forces to the float force
+  buffer and zeroes them for the next step. `nbnxm_reduce_energies` sums the
+  energy slots with a fixed tree in one threadgroup. `nbnxm_reduce_fshift`
+  sums the shift-force slots per shift vector, in pair-list order. The last
+  two run only on steps that need energies or the virial.
+
+**What stays on the CPU.** The other Metal GPU tasks (PME, bonded
+interactions, the update and the free-energy kernels) still add with float
+atomics. With `-reprod` they run on the CPU, where GROMACS's own `-reprod`
+rules apply, and setting `-pme`, `-bonded`, `-update` or `-nbfe` to `gpu`
+is an error that says why. Without `-nb gpu`, `-reprod` behaves as upstream
+does and runs non-bonded interactions on the CPU too. PME tuning, which
+depends on timings, is already off with `-reprod`.
+
+**Reproducibility.** 500 steps of a 12k-atom water box, three runs each.
+The table gives the first 8 hex digits of the MD5 of each run's energy file
+and of its final coordinates:
+
+| System | Kernel | Energy file | Final coordinates |
+|---|---|---|---|
+| Reaction-field | `-reprod` | `90fca84e` ×3 | `b701e0cf` ×3 |
+| Reaction-field | float | 3 different | 3 different |
+| PME | `-reprod` | `b1898e87` ×3 | `2694f16e` ×3 |
+| PME | float | 3 different | 3 different |
+
+**Validation.** `scripts/validate-metal.sh` has a new `-reprod` section.
+For each of the nine non-bonded flavours, it compares the reproducible GPU
+mode with the CPU: LJ and Coulomb energies over a trajectory, every atom's
+force at step 0, and the step-0 pressure, which checks the shift-force
+reduction through the virial. It then repeats the runs and requires
+identical energy files and identical forces. All flavours pass. Relative
+energy differences are at most 7×10⁻⁶ and RMS relative force differences
+at most 1.9×10⁻⁶. Pressures are within 0.12 bar of the CPU, against a
+tolerance of 0.5 bar. Step-0 energies printed in the log match the float
+GPU kernel to all six printed digits. The 104 tests of the GROMACS suite
+pass.
+
+**Speed** (ns/day; median of 3 runs of 2000 steps, `-ntomp 6`; M4 Pro).
+With `-reprod`, PME and the update run on the CPU, so the float column uses
+the same layout (`-nb gpu -pme cpu -update cpu`):
+
+| System | GPU float | GPU `-reprod` | CPU `-reprod` (upstream) |
+|---|---|---|---|
+| 12k waters | 105.1 | 98.7 (0.94×) | 55.5 |
+| 97k waters | 27.8 | 27.5 (0.99×) | 10.6 |
+| Lysozyme, 102k atoms | 24.0 | 22.3 (0.93×) | 9.2 |
+
+The fixed-point sums make the kernel itself 13–17% slower (phase 9). With
+PME on the CPU, the GPU waits for the CPU part of the step, which hides most
+of that, so `-reprod -nb gpu` costs 1–7% here. It runs 1.8–2.6× faster than
+`-reprod` without a GPU, the only choice upstream offers.
+
+**Limits.** The output is reproducible on the same machine, binary and
+thread count. Fixed point is not used to make results match other GPUs or
+the CPU, which sum in other orders. A run with more than one rank
+(`-ntmpi` > 1) also adds the non-local forces in fixed point, but that
+case has not been tested for reproducibility.
