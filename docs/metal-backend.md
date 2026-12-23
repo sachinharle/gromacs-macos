@@ -583,7 +583,9 @@ than 833.)
 Not run yet: the regression tests (the separate `regressiontests-2026.4`
 package from ftp.gromacs.org), and the tests of an MPI build.
 
-**CI.** The "GROMACS (Metal GPU backend)" job now builds with
+**CI.** (Later, the three CI jobs became steps of one job, "macOS (Apple
+Silicon)": with three jobs, GitHub's short supply of macOS arm64 runners
+left most jobs cancelled without a runner.) The "GROMACS (Metal GPU backend)" job now builds with
 `scripts/build.sh --metal --tests`, which also runs the quick unit tests,
 and then runs the mdrun integration tests. GitHub's macOS runners expose
 only an "Apple Paravirtual device", and the backend reports it as
