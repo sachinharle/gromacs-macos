@@ -16,8 +16,13 @@ jobs:
   # cancels a job that gets no runner within 15 minutes. With three jobs per
   # run, usually only one got a runner. Steps run in order, so a failure in an
   # early step skips the later ones.
+  #
+  # Set the repository variable HOSTED_MACOS_CI to "false" to turn this job off,
+  # for example while hosted minutes are unavailable; gpu.yml then still runs on
+  # a self-hosted Mac if one is set up.
   macos:
     name: macOS (Apple Silicon)
+    if: vars.HOSTED_MACOS_CI != 'false'
     runs-on: macos-15
     timeout-minutes: 150
     steps:

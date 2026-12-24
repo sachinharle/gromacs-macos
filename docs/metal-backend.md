@@ -42,6 +42,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 13 | Reproducible free-energy kernels | `nbnxm/metal/`, `mdrun/`, `scripts/` | **done**: `-nbfe gpu -reprod` works, so every Metal GPU kernel has a reproducible mode (patch `0018`) |
 | 14 | Several thread-MPI ranks | `gpu_utils/`, `scripts/` | **done**: domain decomposition and a separate PME rank validated, also under `-reprod`; one command queue per rank, up to 1.36× faster with a PME rank (patch `0019`) |
 | 15 | Faster `-reprod` | `nbnxm/metal/`, `scripts/` | **done**: fixed-point atomics spread over lanes and one i-force addition per threadgroup; the `-reprod` non-bonded step takes 0.89–0.91× the time, up to 1.10× faster end to end (patch `0020`) |
+| 16 | GPU CI on a self-hosted Mac | `.github/`, `scripts/`, `docs/` | **done**: `gpu` workflow and `scripts/ci-gpu.sh` build, test and validate on a real Apple GPU; incremental, 80 s for a one-file change; off until a runner is registered (no patch) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -602,7 +603,7 @@ its CPU paths are correct, and that mdrun falls back cleanly when no usable
 GPU is present. Locally, with `GMX_DISABLE_GPU_DETECTION=1` to get the same
 situation, the 53 quick unit tests and the 30 integration tests pass.
 Testing on the GPU itself still needs an Apple Silicon machine with a real
-GPU, such as a self-hosted runner.
+GPU, such as a self-hosted runner (phase 16 adds that job).
 
 ## Phase 7 details
 
@@ -1400,3 +1401,47 @@ test a build tree; its default is the installed `install-metal/bin/gmx`.
 issues its fixed-point atomics one lane at a time. Free-energy pairs are
 few, so this matters little. The remaining cost of `-reprod` is the second
 word of every addition, about twice the atomic memory traffic of float.
+
+## Phase 16 details
+
+Hosted CI has never run the GPU code: GitHub's macOS runners expose only an
+"Apple Paravirtual device", so every GPU test and `validate-metal.sh` skip
+there (phase 6). Since 24 December 2026 the hosted runs have not started at
+all: GitHub refuses them with "recent account payments have failed or your
+spending limit needs to be increased". Phase 16 adds CI that runs on a real
+Apple GPU, on a Mac registered as a self-hosted runner. It changes no
+GROMACS code, so there is no new patch.
+
+- `scripts/ci-gpu.sh` does the whole pass: host check (Apple Silicon, a real
+  GPU, the tools), the patch series applied to the pinned GROMACS commit, the
+  standalone `metal/` build and tests, the GROMACS Metal build, all 104 test
+  binaries, and `validate-metal.sh`. A missing GPU fails instead of skipping.
+  Run by hand, it does the same.
+- Builds are incremental. The patched tree is made in a scratch worktree
+  and synced into a kept source tree by content (`rsync --checksum`, without
+  copying times), so only files that changed get a new time. With times
+  copied, every file would look new and everything would rebuild.
+- `.github/workflows/gpu.yml` runs the script on a runner labelled
+  `self-hosted, macOS, ARM64, metal-gpu`. It runs only when the repository
+  variable `METAL_GPU_RUNNER` is `true`, so pull requests do not wait for a
+  runner that does not exist. It refuses pull requests from forks, which
+  would otherwise run their code on your Mac. A failed run uploads its logs.
+- `ci.yml` (hosted) can now be turned off with the variable
+  `HOSTED_MACOS_CI` set to `false`.
+- `scripts/build.sh` gained `--src` and `--build-dir`.
+
+Setting up the runner is in [ci-self-hosted.md](ci-self-hosted.md).
+
+**Tested** on this Mac (M4 Pro) by running the script by hand. The workflow
+itself has not run, because no runner is registered yet:
+
+| Run | Source files rewritten | Time | Result |
+|---|---|---|---|
+| Cold, empty folder | 8,708 | 4 min 24 s | 4 + 104 tests pass, validation passes |
+| Nothing changed | 0 | 80 s | same |
+| One kernel file changed (throwaway patch) | 1 | 80 s (15 build steps) | same |
+
+Most of a warm run is the tests (about 30 s) and the validation (35–40
+s). A second run started while one was going was refused, and the first ran
+on. The validation uses the Metal build for both sides, with `-nb cpu` for
+the CPU reference, so the job needs only one build.
