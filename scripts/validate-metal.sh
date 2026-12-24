@@ -14,7 +14,8 @@
 # CPU, then with PME on the GPU (fixed-point spreading). Then it checks bonded
 # interactions on the GPU (-bonded gpu vs -bonded cpu, on solvated lysozyme with
 # three force fields: every bonded type the GPU does) and the GPU update (-update gpu
-# vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling). The reference runs use the CPU
+# vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling), each also with
+# -reprod, which must repeat byte for byte. The reference runs use the CPU
 # build (./install, from scripts/build.sh) if present, else the Metal build
 # itself with -nb cpu, which runs the same CPU SIMD kernels.
 #   scripts/build.sh --metal    (Metal, ./install-metal)
@@ -184,7 +185,7 @@ for entry in "${FLAVOURS[@]}"; do
   IFS='|' read -r name top lines <<< "$entry"
   for r in 1 2; do
     run "$name-rr$r.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rr$r" -nb gpu -pme cpu -reprod -ntmpi 1 -ntomp "$THREADS"
-    run "$name-pr$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pr$r" -nb gpu -pme cpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    run "$name-pr$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pr$r" -nb gpu -pme cpu -reprod -update cpu -ntmpi 1 -ntomp "$THREADS"
   done
   grep -q "1 GPU selected" "$name-rr1.log" || { echo "$name: the -reprod run did not use the GPU" >&2; exit 1; }
   energies "$name-rr1.edr" "$name-rr1.xvg"; pressure "$name-pr1.edr" "$name-pr1.xvg"
@@ -213,7 +214,7 @@ for entry in "${FLAVOURS[@]}"; do
   [[ "$lines" == *"coulombtype = PME"* && "$lines" != *"vdwtype = PME"* ]] || continue
   for r in 1 2; do
     run "$name-rq$r.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rq$r" -nb gpu -pme gpu -reprod -ntmpi 1 -ntomp "$THREADS"
-    run "$name-pq$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pq$r" -nb gpu -pme gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    run "$name-pq$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pq$r" -nb gpu -pme gpu -reprod -update cpu -ntmpi 1 -ntomp "$THREADS"
   done
   grep -q "PME tasks will do all aspects on the GPU" "$name-pq1.log" || { echo "$name: PME did not run on the GPU with -reprod" >&2; exit 1; }
   recip "$name-rq1.edr" "$name-rq1-recip.xvg"; pressure "$name-pq1.edr" "$name-pq1.xvg"
@@ -269,6 +270,10 @@ for ff in amber99sb-ildn charmm27 oplsaa; do
     for b in cpu gpu; do
       run "s0-$b.out" M mdrun -s s0.tpr -deffnm "s0-$b" -nb gpu -pme gpu -bonded "$b" -notunepme -ntmpi 1 -ntomp "$THREADS"
     done
+    # -reprod: fixed-point bonded sums; two runs must give identical bytes
+    for r in 1 2; do
+      run "s0-reprod$r.out" M mdrun -s s0.tpr -deffnm "s0-reprod$r" -nb gpu -pme gpu -bonded gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    done
   )
   d="lyso-$ff"
   grep -q "most bonded interactions on the GPU" "$d/s0-gpu.log" || { echo "$ff: bonded interactions did not run on the GPU" >&2; exit 1; }
@@ -284,6 +289,21 @@ for ff in amber99sb-ildn charmm27 oplsaa; do
   ok=$(awk -v a="$db" -v f="$df" -v bt="$BTOL" -v ft="$FTOL" -v n="$nterms" 'BEGIN { print (a != "mismatch" && n >= 6 && a <= bt && f <= ft) ? "ok" : "FAIL" }')
   [[ "$ok" == ok ]] || FAIL=1
   printf '%-17s %12s %14s %14s  %s\n' "$ff" "$db" "$df" "$nterms" "$ok"
+  # the same comparison with -reprod, which must also repeat byte for byte
+  grep -q "most bonded interactions on the GPU" "$d/s0-reprod1.log" || { echo "$ff: -reprod bonded interactions did not run on the GPU" >&2; exit 1; }
+  bondedterms "$d/s0-reprod1.log" > "$d/bonded-reprod.txt"
+  db=$(paste -d'|' "$d/bonded-cpu.txt" "$d/bonded-reprod.txt" | awk -F'|' '
+      function abs(v) { return v < 0 ? -v : v }
+      $1 != $3 { print "mismatch"; exit } { a = abs($2-$4)/abs($2); if (a > m) m = a } END { printf "%.2e\n", m }')
+  forces "$d/s0-reprod1.trr" "$d/f-reprod1.txt"; forces "$d/s0-reprod2.trr" "$d/f-reprod2.txt"
+  df=$(paste "$d/f-cpu.txt" "$d/f-reprod1.txt" | awk '
+      { for (i = 1; i <= 3; i++) { x = $i - $(i+3); num += x*x; den += $i*$i } }
+      END { if (NR == 0 || den == 0) print "nan"; else printf "%.2e\n", sqrt(num/den) }')
+  same=no
+  cmp -s "$d/s0-reprod1.edr" "$d/s0-reprod2.edr" && cmp -s "$d/f-reprod1.txt" "$d/f-reprod2.txt" && [[ -s "$d/f-reprod1.txt" ]] && same=yes
+  ok=$(awk -v a="$db" -v f="$df" -v bt="$BTOL" -v ft="$FTOL" -v s="$same" 'BEGIN { print (a != "mismatch" && a <= bt && f <= ft && s == "yes") ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s  %s\n' "  -reprod" "$db" "$df" "identical $same" "$ok"
 done
 
 # --- update and constraints on the GPU: 20 steps, compared with -update cpu ---------
@@ -310,6 +330,10 @@ for entry in "${UPDATES[@]}"; do
   for u in cpu gpu; do
     run "$name-$u.out" M mdrun -s "$name.tpr" -deffnm "$name-$u" -nb gpu -pme gpu -update "$u" -notunepme -ntmpi 1 -ntomp "$THREADS"
   done
+  # -reprod: order-independent LINCS and virial sums; two runs must give identical bytes
+  for r in 1 2; do
+    run "$name-reprod$r.out" M mdrun -s "$name.tpr" -deffnm "$name-reprod$r" -nb gpu -pme gpu -update gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+  done
   grep -q "update and constrain coordinates on the GPU" "$name-gpu.log" || { echo "$name: the update did not run on the GPU" >&2; exit 1; }
   lastframe "$name-cpu.trr" > "$name-cpu.txt"; lastframe "$name-gpu.trr" > "$name-gpu.txt"
   read -r dx dv < <(paste "$name-cpu.txt" "$name-gpu.txt" | awk '
@@ -321,5 +345,19 @@ for entry in "${UPDATES[@]}"; do
   ok=$(awk -v x="$dx" -v v="$dv" -v xt="$XTOL" -v vt="$VTOL" 'BEGIN { print (x != "nan" && x <= xt && v <= vt) ? "ok" : "FAIL" }')
   [[ "$ok" == ok ]] || FAIL=1
   printf '%-17s %12s %14s %14s  %s\n' "$name" "$dx" "$dv" "$dp" "$ok"
+  # the same comparison with -reprod, which must also repeat byte for byte
+  grep -q "update and constrain coordinates on the GPU" "$name-reprod1.log" || { echo "$name: the -reprod update did not run on the GPU" >&2; exit 1; }
+  lastframe "$name-reprod1.trr" > "$name-reprod1.txt"; lastframe "$name-reprod2.trr" > "$name-reprod2.txt"
+  read -r dx dv < <(paste "$name-cpu.txt" "$name-reprod1.txt" | awk '
+      { d = 0; for (i = 1; i <= 3; i++) d += ($i - $(i+6))^2; d = sqrt(d); if (d > mx) mx = d
+        for (i = 4; i <= 6; i++) { num += ($i - $(i+6))^2; den += $i^2 } }
+      END { if (NR == 0 || den == 0) print "nan nan"; else printf "%.2e %.2e\n", mx, sqrt(num/den) }')
+  pressure "$name-reprod1.edr" "$name-reprod1-p.xvg"
+  dp=$(maxpdiff "$name-cpu-p.xvg" "$name-reprod1-p.xvg")
+  same=no
+  cmp -s "$name-reprod1.edr" "$name-reprod2.edr" && cmp -s "$name-reprod1.txt" "$name-reprod2.txt" && [[ -s "$name-reprod1.txt" ]] && same=yes
+  ok=$(awk -v x="$dx" -v v="$dv" -v xt="$XTOL" -v vt="$VTOL" -v s="$same" 'BEGIN { print (x != "nan" && x <= xt && v <= vt && s == "yes") ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s  %s\n' "  -reprod" "$dx" "$dv" "$dp" "$ok (identical $same)"
 done
 exit $FAIL
