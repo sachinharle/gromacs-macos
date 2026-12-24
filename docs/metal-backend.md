@@ -41,6 +41,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 12 | Reproducible bonded interactions and update | `listed_forces/`, `mdlib/`, `gpu_utils/`, `scripts/` | **done**: `-reprod` can run everything but free-energy pairs on the GPU, at 0.82–0.87× the float speed (patch `0017`) |
 | 13 | Reproducible free-energy kernels | `nbnxm/metal/`, `mdrun/`, `scripts/` | **done**: `-nbfe gpu -reprod` works, so every Metal GPU kernel has a reproducible mode (patch `0018`) |
 | 14 | Several thread-MPI ranks | `gpu_utils/`, `scripts/` | **done**: domain decomposition and a separate PME rank validated, also under `-reprod`; one command queue per rank, up to 1.36× faster with a PME rank (patch `0019`) |
+| 15 | Faster `-reprod` | `nbnxm/metal/`, `scripts/` | **done**: fixed-point atomics spread over lanes and one i-force addition per threadgroup; the `-reprod` non-bonded step takes 0.89–0.91× the time, up to 1.10× faster end to end (patch `0020`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1133,7 +1134,7 @@ only figures within this table compare:
 | Lysozyme, 102k atoms | 93.8 | 77.4 (0.82×) | 67.4 (0.72×) |
 
 Bitwise-reproducible runs now cost 13–18% against the default float kernels,
-down from 28–40% in phase 11's layout. Most of the cost is the fixed-point
+down from 28–40% in phase 11's layout (phase 15 lowers this). Most of the cost is the fixed-point
 non-bonded kernel (phase 9: 13–17% kernel time). With everything on the GPU,
 the CPU no longer hides it.
 
@@ -1325,3 +1326,77 @@ rest. It would not make multi-rank runs faster than one rank, so it is not
 done here. Multi-rank runs are correct, and reproducible with `-reprod`. They
 are useful where a rank layout is needed for other reasons, for example to
 match a run made elsewhere.
+
+## Phase 15 details
+
+Phase 15 makes `-reprod` cheaper. Its cost against the float kernels was
+13–18% (phase 12), and most of it was the fixed-point non-bonded kernel.
+That kernel adds each force component as two 32-bit integer words, a high
+and a low word, so it issues six integer atomics per force where the float
+kernel issues three. Phase 15 changes how they are issued, not the
+format, in `nbnxm/metal/nbnxm_metal_kernels.metal`:
+
+- **Lane-spread atomics** (`addForceFixedWord`). After the reduction over the
+  i-atoms, all eight lanes of a j-atom hold its force. Before, one lane
+  issued all six atomics in turn. Now six lanes each issue one word, so a
+  SIMD-group adds the forces of its four j-atoms with one atomic
+  instruction instead of six. The words, their rounding and the sums are
+  the same as before: on its own, this gives the same bytes as phase 14.
+- **One i-force addition per threadgroup.** Each of the two SIMD-groups used
+  to add its own part of every i-atom's force. Now both write their part to
+  threadgroup memory, and after a barrier each SIMD-group adds 4 of the 8
+  i-clusters, the two parts summed in float in a fixed order. Each i-atom
+  gets one fixed-point addition instead of two, again spread over lanes.
+
+The result is still reproducible, but the second change rounds differently,
+so **phase 15 `-reprod` output differs from phase 14's**: a run made with an
+earlier build will not repeat bit for bit with this one. Accuracy is
+unchanged (step-0 forces within 2.2e-6 RMS relative of the CPU, as before).
+
+**Tried and dropped.** A 64-bit fixed-point format (units of 2^-20 kJ/mol/nm,
+two words, with the carry out of the low word detected from the old value
+the atomic returns) needs one atomic for most additions instead of two. It
+was slower: 0.85–0.90× the speed of the old `-reprod` kernel end to end. A
+likely cause is that atomics whose old value is used cost more than ones whose
+result is discarded; this was not measured on its own. Folding
+`nbnxm_fixed_to_f` into the kernel was not tried: it reads 8 bytes and
+writes 4 per force component, about 1–3 MB per step here, a few percent of
+the kernel.
+
+**GPU time** of the non-bonded step (kernel plus `nbnxm_fixed_to_f`, µs per
+step, from `GMX_METAL_TRACE`; median over steps, then over 4 interleaved
+runs of 1000 steps; M4 Pro):
+
+| System | Float | `-reprod`, phase 14 | `-reprod`, phase 15 | Phase 15 / 14 |
+|---|---|---|---|---|
+| 33,675 waters | 341 (8 runs) | 413 (+21%) | 374 (+10%) | 0.91× |
+| 98,319 waters | 993 (8 runs) | 1175 (+18%) | 1048 (+5%) | 0.89× |
+
+At 12,165 waters the GPU switched between two speeds from run to run, float
+runs included (133–270 µs), so those numbers are not given.
+
+**Speed** (ns/day, all on the GPU, median of 8 interleaved runs of 3000
+steps). Another job used about 4–6 CPU cores throughout. The ratio is the
+median over runs paired one after the other:
+
+| System | Float | `-reprod`, phase 14 | `-reprod`, phase 15 | Phase 15 / 14 | Faster in |
+|---|---|---|---|---|---|
+| 33,675 waters | 193–196 | 160.6 | 161.7 | 1.04× | 5 of 8 |
+| 98,319 waters | 83–88 | 69.1 | 74.4 | 1.10× | 7 of 8 |
+
+The gain at 34k atoms is within the noise; at 98k it is not. Float runs
+use the same code as before (the changes are behind the `kReproducible`
+function constant). `validate-metal.sh` passes in full and the 104 tests
+pass.
+
+**Script fix.** `validate-metal.sh` used to send each command's output to
+`NAME.log`, which is also the log mdrun writes for `-deffnm NAME`. The two
+wrote over each other, so a failing mdrun's error message could be lost.
+Command output now goes to `NAME.out`, and a failure prints its exit code.
+Run the script with `--metal-gmx build/gromacs-mixed-metal/bin/gmx` to
+test a build tree; its default is the installed `install-metal/bin/gmx`.
+
+**Limits.** The free-energy kernel (`nbnxm_fep_metal_kernels.metal`) still
+issues its fixed-point atomics one lane at a time. Free-energy pairs are
+few, so this matters little. The remaining cost of `-reprod` is the second
+word of every addition, about twice the atomic memory traffic of float.

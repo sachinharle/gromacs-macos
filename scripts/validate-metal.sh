@@ -60,7 +60,15 @@ echo "Working in $WORK"
 
 C() { "$CPU_GMX" "$@" -quiet; }
 M() { "$METAL_GMX" "$@" -quiet; }
-run() { local log="$1"; shift; "$@" > "$log" 2>&1 || { echo "FAILED: $*  (see $WORK/$log)" >&2; tail -20 "$log" >&2; exit 1; }; }
+# run NAME.log CMD...: CMD's output goes to NAME.out, so that it does not write over
+# mdrun's own NAME.log when NAME is also mdrun's -deffnm.
+run() {
+  local out="${1%.log}.out" log="$1" code=0; shift
+  "$@" > "$out" 2>&1 || code=$?
+  if (( code != 0 )); then
+    echo "FAILED (exit $code): $*  (see $WORK/$out and $WORK/$log)" >&2; tail -20 "$out" >&2; exit 1
+  fi
+}
 
 # --- system: SPC/E water, energy-minimized, 2 ps NVT trajectory -------------------
 run solvate.log C solvate -cs spc216 -box 5 5 5 -o water.gro
