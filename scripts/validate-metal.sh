@@ -15,7 +15,9 @@
 # interactions on the GPU (-bonded gpu vs -bonded cpu, on solvated lysozyme with
 # three force fields: every bonded type the GPU does) and the GPU update (-update gpu
 # vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling), each also with
-# -reprod, which must repeat byte for byte. The reference runs use the CPU
+# -reprod, which must repeat byte for byte. Last, free-energy perturbed pairs with
+# -nbfe gpu -reprod vs -nbfe cpu (PME and reaction field), which must repeat too.
+# The reference runs use the CPU
 # build (./install, from scripts/build.sh) if present, else the Metal build
 # itself with -nb cpu, which runs the same CPU SIMD kernels.
 #   scripts/build.sh --metal    (Metal, ./install-metal)
@@ -37,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     --cpu-gmx)   CPU_GMX="$2"; shift 2 ;;
     --metal-gmx) METAL_GMX="$2"; shift 2 ;;
     --workdir)   WORK="$2"; shift 2 ;;
-    -h|--help)   sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -359,5 +361,59 @@ for entry in "${UPDATES[@]}"; do
   ok=$(awk -v x="$dx" -v v="$dv" -v xt="$XTOL" -v vt="$VTOL" -v s="$same" 'BEGIN { print (x != "nan" && x <= xt && v <= vt && s == "yes") ? "ok" : "FAIL" }')
   [[ "$ok" == ok ]] || FAIL=1
   printf '%-17s %12s %14s %14s  %s\n' "  -reprod" "$dx" "$dv" "$dp" "$ok (identical $same)"
+done
+# --- free-energy pairs on the GPU with -reprod: 64 copies of the "relative" test ----
+# system (an asparagine with perturbed charges and LJ types, in water; soft-core,
+# foreign lambdas). Step 0 with -nbfe gpu -reprod vs -nbfe cpu: forces, the LJ and
+# Coulomb energies, dV/dl and the foreign-lambda energy differences; then two 20-step
+# runs must repeat byte for byte. (The virial is not compared: with reaction field
+# upstream's CPU free-energy path gets Vir-YY wrong in triclinic boxes; see phase 7.)
+FEPDB="$ROOT/gromacs/src/testutils/simulationdatabase/freeenergy/relative"
+mkdir -p fep
+run fep/genconf.log C genconf -f "$FEPDB/conf.gro" -o fep/conf.gro -nbox 4 4 4
+awk '/^\[ *molecules *\]/ { print; for (i = 0; i < 64; i++) print "ASN 1\nSOL 56"; exit } { print }' \
+  "$FEPDB/topol.top" > fep/topol.top
+sed -e 's/^nsteps .*/nsteps = 20/' "$FEPDB/grompp.mdp" > fep/pme.mdp
+sed -e 's/^coulomb_type .*/coulomb_type = reaction-field/' -e 's/^coulomb-modifier .*/coulomb-modifier = Potential-shift/' \
+  fep/pme.mdp > fep/rf.mdp
+# term|value of the first energy frame, and "dH|value" for each foreign-lambda energy difference
+edrterms() { M dump -e "$1" 2>/dev/null | awk '
+    /Component +Energy/ { e = 1; next }
+    e && NF >= 2 && $NF ~ /e[-+]/ { v = $NF; sub(/ +[^ ]+$/, ""); gsub(/^ +| +$/, ""); print $0 "|" v; next }
+    e { e = 0 }
+    /Sub block +2 .*type=float/ { h = 1; next }
+    h && NF == 2 && $1 ~ /^[0-9]+$/ { print "dH|" $2; next }
+    { h = 0 }
+    /step: +1$/ { exit }'; }
+echo
+printf '%-17s %12s %12s %12s %14s  %s\n' "free energy" "rel dE" "rel ddV/dl" "rel dForeign" "rms rel dF" result
+for c in pme rf; do
+  d=fep
+  pmeflag=(); [[ "$c" == pme ]] && pmeflag=(-pme gpu)
+  run "$d/$c-grompp.log" C grompp -f "$d/$c.mdp" -c "$d/conf.gro" -p "$d/topol.top" -o "$d/$c.tpr" -maxwarn 20
+  run "$d/$c-s0-cpu.out" M mdrun -s "$d/$c.tpr" -deffnm "$d/$c-s0-cpu" -nsteps 0 -nb gpu ${pmeflag[@]+"${pmeflag[@]}"} -nbfe cpu -notunepme -ntmpi 1 -ntomp "$THREADS"
+  run "$d/$c-s0-reprod.out" M mdrun -s "$d/$c.tpr" -deffnm "$d/$c-s0-reprod" -nsteps 0 -nb gpu ${pmeflag[@]+"${pmeflag[@]}"} -nbfe gpu -reprod -notunepme -ntmpi 1 -ntomp "$THREADS"
+  for r in 1 2; do
+    run "$d/$c-reprod$r.out" M mdrun -s "$d/$c.tpr" -deffnm "$d/$c-reprod$r" -nb gpu ${pmeflag[@]+"${pmeflag[@]}"} -nbfe gpu -reprod -notunepme -ntmpi 1 -ntomp "$THREADS"
+  done
+  grep -q "Non-bonded free-energy calculations on the GPU" "$d/$c-s0-reprod.log" || { echo "fep $c: free-energy pairs did not run on the GPU with -reprod" >&2; exit 1; }
+  edrterms "$d/$c-s0-cpu.edr" > "$d/$c-e-cpu.txt"; edrterms "$d/$c-s0-reprod.edr" > "$d/$c-e-reprod.txt"
+  read -r de ddvdl dfor < <(paste -d'|' "$d/$c-e-cpu.txt" "$d/$c-e-reprod.txt" | awk -F'|' '
+      function abs(v) { return v < 0 ? -v : v }
+      $1 != $3 { bad = 1 }
+      $1 == "LJ (SR)" || $1 == "Coulomb (SR)" { a = abs($2-$4)/abs($2); if (a > e) e = a }
+      $1 == "dVcoul/dl" || $1 == "dVvdw/dl" { a = abs($2-$4)/abs($2); if (a > l) l = a }
+      $1 == "dH" { nh++; a = abs($2-$4); if (a > h) h = a; if (abs($2) > hm) hm = abs($2) }
+      END { if (bad || nh == 0) print "mismatch mismatch mismatch"; else printf "%.2e %.2e %.2e\n", e, l, h/hm }')
+  forces "$d/$c-s0-cpu.trr" "$d/$c-f-cpu.txt"; forces "$d/$c-s0-reprod.trr" "$d/$c-f-reprod.txt"
+  df=$(paste "$d/$c-f-cpu.txt" "$d/$c-f-reprod.txt" | awk '
+      { for (i = 1; i <= 3; i++) { x = $i - $(i+3); num += x*x; den += $i*$i } }
+      END { if (NR == 0 || den == 0) print "nan"; else printf "%.2e\n", sqrt(num/den) }')
+  same=no
+  cmp -s "$d/$c-reprod1.edr" "$d/$c-reprod2.edr" && cmp -s "$d/$c-reprod1.trr" "$d/$c-reprod2.trr" && [[ -s "$d/$c-reprod1.trr" ]] && same=yes
+  ok=$(awk -v a="$de" -v l="$ddvdl" -v h="$dfor" -v f="$df" -v et="$ETOL" -v bt="$BTOL" -v ft="$FTOL" -v s="$same" \
+    'BEGIN { print (a != "mismatch" && a <= et && l <= bt && h <= et && f <= ft && s == "yes") ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %12s %12s %14s  %s (identical %s)\n' "$c -reprod" "$de" "$ddvdl" "$dfor" "$df" "$ok" "$same"
 done
 exit $FAIL
