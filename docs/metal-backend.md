@@ -33,6 +33,11 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 4 | GPU update and constraints (LINCS/SETTLE), bonded interactions, GPU-resident steps | `patches/` | **done**: `mdrun -update gpu` keeps the state on the GPU between search steps; `-bonded gpu` runs every bonded type the GPU path supports |
 | 5 | GPU performance: profile the step, remove scheduling bubbles, faster FFT | `patches/` | **done**: one command queue for all streams and a paired real-to-complex FFT; 16% faster at 97k atoms, 42% at 12k |
 | 6 | Test coverage: the full GROMACS test suite on the Metal build, tests in CI | `.github/`, `scripts/` | **done**: all 104 test binaries pass on the GPU; CI builds and runs them |
+| 7 | Free-energy non-bonded kernels on the GPU (`-nbfe gpu`) | `patches/` | **done**: perturbed pairs, their energies, dV/dλ and foreign-λ energies on the GPU; the kernel is 7.5× faster than the CPU one on 6 threads |
+| 8 | Large-grid FFT speed: grid sizes with odd prime factors | `patches/` | **done**: symmetric radix-11 and radix-13 butterflies; the 3D FFT is 3.1× faster at 104³ and 2.1× at 88³, and the 104³ FEP run 23% faster |
+| 9 | Non-bonded kernel speed | `docs/` | **done, no code change**: profiled the cluster-pair kernel and tried eight changes; none was faster, so the kernel is unchanged (findings below) |
+| 10 | Reproducible non-bonded kernels | `nbnxm/`, `mdrun/`, `taskassignment/`, `scripts/` | **done**: `mdrun -reprod -nb gpu` gives bitwise-identical runs, 1.8–2.6× faster than `-reprod` with non-bonded on the CPU (patch `0015`) |
+| 11 | Reproducible PME | `ewald/`, `mdrun/`, `scripts/` | **done**: `-reprod` can run PME on the GPU too, 1.5–1.6× faster than phase 10's `-reprod` at 97k–102k atoms (patch `0016`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -581,7 +586,9 @@ than 833.)
 Not run yet: the regression tests (the separate `regressiontests-2026.4`
 package from ftp.gromacs.org), and the tests of an MPI build.
 
-**CI.** The "GROMACS (Metal GPU backend)" job now builds with
+**CI.** (Later, the three CI jobs became steps of one job, "macOS (Apple
+Silicon)": with three jobs, GitHub's short supply of macOS arm64 runners
+left most jobs cancelled without a runner.) The "GROMACS (Metal GPU backend)" job now builds with
 `scripts/build.sh --metal --tests`, which also runs the quick unit tests,
 and then runs the mdrun integration tests. GitHub's macOS runners expose
 only an "Apple Paravirtual device", and the backend reports it as
@@ -593,3 +600,430 @@ situation, the 53 quick unit tests and the 30 integration tests pass.
 Testing on the GPU itself still needs an Apple Silicon machine with a real
 GPU, such as a self-hosted runner.
 
+## Phase 7 details
+
+Phase 7 ports upstream's GPU free-energy kernels, so far CUDA-only, to
+Metal (patches `0012` and `0013`). With `mdrun -nbfe gpu`, the perturbed
+atom pairs of an alchemical run stay on the GPU with the rest of the
+non-bonded work. As upstream, the GPU free-energy path is opt-in: the
+default `-nbfe auto` keeps it on the CPU.
+
+**What runs on the GPU.** Two MSL kernels, ports of
+`nbfe_cuda_kernel.cuh` and `nbfe_foreign_cuda_kernel.cuh`:
+
+- `nbnxm_fep_kernel`: forces and shift forces of the perturbed pairs, and
+  on energy steps their Coulomb and LJ energies and dV/dλ.
+- `nbnxm_fep_foreign_kernel`: on dH/dλ output steps, the energies and dV/dλ
+  at every foreign λ, which `dhdl.xvg` needs. It runs when soft-core is on
+  and the run has foreign λ values.
+
+Both use the Beutler soft-core with sc-power 1 or 2, A and B states, and
+the atom-pair free-energy list that the search builds. One 32-wide
+SIMD-group takes one perturbed i-atom, one j-atom per lane. The flavours
+are function constants: plain cut-off, reaction field or Ewald
+electrostatics; plain, geometric or Lorentz–Berthelot LJ; force or
+potential switch; twin cut-off. MSL has no `erf`, so the Ewald exclusion
+correction uses a Taylor series below 0.5 and 1 − erfc above. The self
+pair has β·r ≈ 2·10⁻³, where 1 − erfc would lose most of its digits. The
+kernels live in their own library, which is compiled at the first
+free-energy launch.
+
+The host side was already backend-neutral, apart from the upload of the
+per-atom A/B charges and LJ parameters, which was CUDA-only. `0012`
+enables it for Metal. `0013` sets the `NonbondedFE` capability and adds two
+Metal-only refusals to the `-nbfe gpu` check:
+- **LJ-PME**: the kernels have no LJ-Ewald flavours.
+- **A non-zero `delta-lambda`**: λ goes to the device once at setup, so a
+  changing λ would otherwise be ignored without warning.
+
+Upstream's other limits stay: Beutler soft-core only, no expanded
+ensemble.
+
+**Validation.** Three checks, on an M4 Pro:
+
+- **`MdrunFEPTests`**: all 12 FreeEnergyReferenceTest systems run with
+  `-nbfe gpu` (the log says "Non-bonded free-energy calculations on the
+  GPU") and pass. The tests check energies, dV/dλ and every `dhdl.xvg`
+  column against reference data from the CPU.
+- **CPU vs GPU, step by step**: the test systems are small and use PME with
+  force switch, and in single precision the tests compare no forces. So a
+  separate script compared step-0 forces, energies, dV/dλ, the virial and
+  the `dhdl.xvg` columns between `-nbfe cpu` and `-nbfe gpu`. It covered
+  26 configurations built from the test systems:
+  - analytical Ewald with force switch, potential switch and potential
+    shift; twin cut-off; reaction field; plain cut-off;
+  - soft-core off; sc-power 2; λ states 0, 4, 12 and 19;
+  - decoupling with and without intramolecular coupling; a net-charge
+    system;
+  - LJ parameters: the switched-LJ variants use the type table and the
+    others the geometric combination rule; eight were repeated with
+    Lorentz–Berthelot rules.
+
+  Forces agree to the precision `gmx dump` prints: the RMS difference is at
+  most 1·10⁻³ kJ mol⁻¹ nm⁻¹, against force RMS values of 830–1,100.
+  Energies and dV/dλ agree to the printed six digits. Foreign-λ energies
+  agree to 2·10⁻³ kJ/mol.
+- **Full suite**: the whole test suite still passes, 104 of 104 binaries.
+
+**A virial difference, traced to upstream's CPU path.** With reaction
+field or plain cut-off, and only there, one virial component differed
+between the CPU and GPU free-energy runs: Vir-YY, by up to 20 kJ/mol, in
+these triclinic test boxes. Forces and energies were identical. To find the
+correct value, a copy of the system with flexible water (no constraints)
+was run with all coordinates and the box scaled along y by 1 ± ε. The
+finite difference gives Ξ_yy = ½ dE/dε, stable at −881.8 to −882.0 for ε
+from 0.001 to 0.004. The three runs gave:
+
+| Run | Vir-YY (kJ/mol) |
+|---|---|
+| `-nbfe gpu` (this phase) | −881.9 |
+| `-nb gpu -nbfe cpu` | −860.3 |
+| `-nb cpu` | −875.9 |
+
+So the GPU kernel is right, and upstream's CPU free-energy path is off for
+this case. Plain cut-off shows the same pattern, but there the force jumps
+at the cut-off and the finite difference is not a usable reference.
+Non-perturbed runs, and all PME runs, agree to six digits. The CPU-side
+cause was not investigated here.
+
+**Performance.** The test was 64 copies of the "relative" system (an
+asparagine with perturbed charges and types, in water): 11,328 atoms with
+64 perturbed molecules, in a triclinic box. Runs used 6 OpenMP threads and
+`-notunepme`; figures are the median of 3 runs. Upstream refuses GPU
+update for this system because it perturbs masses and constraints, so
+update ran on the CPU in all cases.
+
+| Setup | `-nbfe cpu` | `-nbfe gpu` |
+|---|---|---|
+| Free-energy kernel alone, per step | 1.27 ms (CPU, 6 threads) | 0.17 ms (GPU) |
+| Reaction field, SD, 2 fs | 69.3 ns/day | 87.5 ns/day (1.26×) |
+| PME on the GPU, md-vv, 1 fs | 22.7 ns/day | 24.4 ns/day (1.07×) |
+| PME on the GPU, SD, 2 fs | 33.5 ns/day | 33.0 ns/day |
+
+The end-to-end gain is only as large as the CPU time the move frees. In
+the PME runs the GPU is the critical path. The PME grid is 104³ (the box
+is 12 nm), and its two FFTs take 1.7 ms per step, ten times the
+free-energy kernel. Moving the free-energy work onto the GPU then adds GPU
+time without shortening the step. The FFT at this size is the obvious next
+target for performance.
+
+## Phase 8 details
+
+Phase 8 speeds up the built-in Metal FFT for PME grids whose sizes have
+large odd prime factors. Those grids were the slow case left by phase 7:
+the 104³ grid of the free-energy test took 1.7 ms per step in its two
+FFTs.
+
+**Profiling.** A standalone benchmark timed the 3D FFT from the
+`GMX_METAL_TRACE` command-buffer trace. Launch overhead is not the issue:
+the GPU is idle for 0.5 µs between transforms. Sizes made of factors 2
+and 4 ran at 170–195 GB/s, close to the memory bandwidth of the M4 Pro
+(about 273 GB/s peak). Sizes with a factor 11 or 13 did not:
+
+| Grid | Factors | GPU time per 3D FFT | Effective bandwidth |
+|---|---|---|---|
+| 96³ | 4·4·2·3 | 124 µs | 168 GB/s |
+| 128³ | 4·4·4·2 | 256 µs | 196 GB/s |
+| 88³ | 4·2·11 | 198 µs | 84 GB/s |
+| 104³ | 4·2·13 | 421 µs | 65 GB/s |
+
+Timing each pass on its own showed the cause. At 104³ all three passes took
+about 140 µs, including the contiguous z pass, so the time went into
+computation, not memory access. The odd-prime Stockham stages were a direct
+R-point DFT: (R−1)² complex multiplies per butterfly, with the twiddle
+factors loaded from device memory.
+
+**The change.** Radix 11 and 13 now use a symmetric butterfly. Inputs r
+and R−r are paired, a_r = v_r + v_{R−r} and b_r = v_r − v_{R−r}. Outputs
+X_k and X_{R−k} then share Σ a_r cos(2πrk/R) and differ only in the sign of
+i Σ b_r sin(2πrk/R). That takes a quarter of the real multiplies. The
+coefficients are written as literals: R and m are compile-time constants
+in the kernel, so the `switch` in `rootOfUnity()` folds away. A
+program-scope `constant` table of the same values did not fold. It slowed
+every size, even the radix-2 and radix-4 ones, and was dropped.
+
+The same butterfly also made the radix-3, 5 and 7 stages faster: the 84³
+FFT ran 1.5× faster. But in `mdrun` with 12k waters (a 42³ grid, 2·3·7),
+the run was 10% slower. The FFT itself was faster there too. The
+non-bonded kernel, which runs on the GPU at the same time, took 30% longer.
+This was repeated with the run order varied, and with an unchanged kernel
+as a control. The cause was not tracked further, so radix 3, 5 and 7 keep
+the direct DFT.
+
+**Accuracy.** The benchmark compares the forward transform of random data
+with a double-precision DFT at 17 wave vectors. On every grid tested
+(9×10×13 up to 143×22×26 and 104³), the largest error is about 1.3×10⁻⁷ of
+the largest coefficient, as before. The round trip still returns the input
+to 6–7×10⁻⁷. The 42³ water run gives identical step-0 energies with the
+old and new kernels. All 104 test binaries pass, `fft-test` included.
+
+**Performance.** GPU time per 3D FFT (10th percentile of 300 transforms,
+M4 Pro):
+
+| Grid | Before | After | |
+|---|---|---|---|
+| 48³ | 24.3 µs | 24.3 µs | 1.00× |
+| 64³ | 38.8 µs | 38.8 µs | 1.00× |
+| 84³ | 120.0 µs | 119.1 µs | 1.01× |
+| 88³ | 198.4 µs | 93.1 µs | 2.13× |
+| 96³ | 123.5 µs | 123.6 µs | 1.00× |
+| 100³ | 118.9 µs | 118.9 µs | 1.00× |
+| 104³ | 421.1 µs | 134.5 µs | 3.13× |
+| 108³ | 174.6 µs | 169.4 µs | 1.03× |
+| 112³ | 236.1 µs | 233.8 µs | 1.01× |
+| 120³ | 229.0 µs | 218.9 µs | 1.05× |
+| 128³ | 256.2 µs | 237.4 µs | 1.08× |
+| 144³ | 417.4 µs | 356.5 µs | 1.17× |
+
+The gains at 120³ to 144³ were measured but not explained: those sizes have
+no factor 11 or 13, and their kernel code did not change.
+
+In `mdrun` (6 OpenMP threads, `-notunepme`, all of PME on the GPU), the
+104³ free-energy system with SD (2 fs, `-nbfe gpu`) went from 33.9 to
+41.6 ns/day (1.23×). The other benchmark grids, 84³ (97k waters), 42³
+(12k waters) and 100³ (lysozyme), have no factor 11 or 13, so their FFT
+code is unchanged. The two water systems ran within the noise of the old
+kernel.
+
+## Phase 9 details
+
+Phase 9 profiled the non-bonded cluster-pair kernel. After phase 8 it is the
+largest GPU cost per step: about 0.97 ms of the 2 ms step at 97k waters, and
+0.93 ms for solvated lysozyme (102k atoms). The phase ends
+without a code change, because no change that kept the forces right made the
+kernel faster. This section records what was measured, so later work can
+start from it.
+
+**Method.** Kernel variants were loaded from a file through a temporary hook
+and timed with the `GMX_METAL_TRACE` command-buffer trace. The time is the
+median GPU time of the kernel in all-GPU runs (`-nb gpu -pme gpu -update
+gpu`, `-notunepme`), taking the best of two interleaved rounds. Two
+identical kernels timed this way agreed to 1% for 97k waters and lysozyme,
+and to about 10% for 12k waters. With PME on the CPU instead, the GPU sat
+idle between steps, clocked down, and two identical kernels differed by 16%.
+
+**How busy the kernel is.** By GROMACS's own flop count, the 97k-water
+kernel does 93 million pair interactions per step and runs at about
+6 TFLOP/s. Work was added to the kernel, without changing the forces, to
+see what each part costs:
+
+| Added work | Kernel time |
+|---|---|
+| A second set of j-force atomic adds (add 2f, then −f) | +2.5% |
+| A second evaluation of the Ewald correction polynomial | +13–15% |
+
+The atomics are mostly hidden behind arithmetic; the Ewald correction is
+about an eighth of the kernel.
+
+**Variants tried** (kernel time relative to the unchanged kernel; above 1 is
+faster):
+
+| Change | 97k waters | Lysozyme |
+|---|---|---|
+| Tabulated Ewald correction (upstream's `coulomb_tab`, linear interpolation) | 0.95 | 0.99 |
+| LJ parameter table instead of the Lorentz-Berthelot rule (`GMX_NO_LJ_COMB_RULE`) | 0.95 | 0.99 |
+| i-cluster coordinates and LJ parameters in registers, not threadgroup memory | 0.90 | 0.92 |
+| Fast reciprocal in the Ewald correction | 0.99 | 1.00 |
+| x, y and z atomic adds spread over lanes (one instruction instead of three) | 0.99 | 1.00 |
+| 2 super-clusters per threadgroup (128 threads) | 1.00 | 1.00 |
+| 4 super-clusters per threadgroup (256 threads) | 0.94 | 0.98 |
+| Fixed-point force sums with 32-bit integer atomics (two words per component)¹ | 0.88 | 0.87 |
+
+¹ Timed against the previous build, since it changes the host code too.
+
+The fixed-point version cost 9% and 15% in ns/day for the two systems, and
+17% for 12k waters. It passed `scripts/validate-metal.sh`, and it had one
+property the float kernel lacks. Three runs of the same step gave bitwise
+identical forces (a reaction-field water box, no PME), while the float
+atomics gave different forces on every run. A reproducible mode could be
+built on it, at that cost. Upstream refuses `mdrun -reprod` with GPU
+non-bonded interactions. Phase 10 builds that mode, as an option.
+
+The pipeline of each flavour can run 1024 threads per threadgroup, and
+Instruments recorded no register spills. So neither register pressure nor
+threadgroups per core limit the kernel.
+
+**A pitfall.** The first estimates came from variants that *removed* work:
+no j-force atomics, no Ewald correction, or integer adds of garbage values.
+These suggested 1.3–1.5× speedups. They were wrong. With wrong forces, the
+system heats up within a few dozen steps, the rolling pruning drops most
+pairs, and the kernel gets fast for that reason alone. A fixed-point kernel
+built on that estimate turned out slower. Only variants that keep the forces
+correct, as in the tables above, give usable numbers.
+
+**Pruning interval.** Setting the dynamic-pruning interval
+(`GMX_NSTLIST_DYNAMICPRUNING`) to 2, 4, 6 or 15 steps, against upstream's
+choice of 10, changed ns/day by no more than the ±4% run-to-run noise of
+this machine. 97k waters leaned towards less frequent pruning (93 against
+86 ns/day at 15 steps), and lysozyme did not. Settling this would take
+longer runs on an idle machine.
+
+**What is left.** Finding where the time goes would need the GPU's
+performance counters (ALU and memory-unit utilization). The default
+Instruments counter set records only the ray-tracing unit; a custom counter
+template would be the next step. The pair list itself (8×8 cluster pairs,
+pruned per cluster pair) is upstream's design, so a gain beyond that would
+need a different list layout.
+
+## Phase 10 details
+
+Phase 10 makes `mdrun -reprod` work with non-bonded interactions on the
+GPU. Upstream refuses that combination, because GPU kernels add forces with
+floating-point atomics. Floating-point addition is not associative, and the
+order in which threadgroups run differs from run to run, so the sums
+differ in the last bits. Over a few hundred steps those bits grow into
+visibly different trajectories. With `-reprod -nb gpu`, two identical runs
+on the same machine and build now give identical output, byte for byte.
+
+**How the kernel sums.** A function constant, `kReproducible`, selects the
+mode, so the default kernel is unchanged.
+
+- *Forces* are summed in fixed point. Each force component is two 32-bit
+  integers: a high word in kJ/mol/nm and a low word in units of
+  2⁻¹⁶ kJ/mol/nm. A value is split as `hi = trunc(v)`,
+  `lo = round((v − hi)·2¹⁶)`, which is exact in float up to the rounding of
+  `lo`, and both words are added with integer atomics. Integer sums do not
+  depend on the order of the additions. Each addition is rounded to
+  2⁻¹⁷ kJ/mol/nm, far below the float error of the force itself. The low
+  word cannot overflow unless one component gets more than 32,768 additions
+  per step (it gets about a hundred), and the high word covers forces up to
+  2³¹ kJ/mol/nm. The two words are kept apart rather than carried, so an
+  addition is two independent atomics.
+- *Energies and shift forces* (the virial) are not summed with atomics at
+  all. Each SIMD-group writes its values to its own slot.
+- *Three helper kernels* run after the non-bonded kernel, in the same command
+  buffer. `nbnxm_fixed_to_f` adds the fixed-point forces to the float force
+  buffer and zeroes them for the next step. `nbnxm_reduce_energies` sums the
+  energy slots with a fixed tree in one threadgroup. `nbnxm_reduce_fshift`
+  sums the shift-force slots per shift vector, in pair-list order. The last
+  two run only on steps that need energies or the virial.
+
+**What stays on the CPU.** (Phase 11 lets PME run on the GPU with `-reprod` too.) The other Metal GPU tasks (PME, bonded
+interactions, the update and the free-energy kernels) still add with float
+atomics. With `-reprod` they run on the CPU, where GROMACS's own `-reprod`
+rules apply, and setting `-pme`, `-bonded`, `-update` or `-nbfe` to `gpu`
+is an error that says why. Without `-nb gpu`, `-reprod` behaves as upstream
+does and runs non-bonded interactions on the CPU too. PME tuning, which
+depends on timings, is already off with `-reprod`.
+
+**Reproducibility.** 500 steps of a 12k-atom water box, three runs each.
+The table gives the first 8 hex digits of the MD5 of each run's energy file
+and of its final coordinates:
+
+| System | Kernel | Energy file | Final coordinates |
+|---|---|---|---|
+| Reaction-field | `-reprod` | `90fca84e` ×3 | `b701e0cf` ×3 |
+| Reaction-field | float | 3 different | 3 different |
+| PME | `-reprod` | `b1898e87` ×3 | `2694f16e` ×3 |
+| PME | float | 3 different | 3 different |
+
+**Validation.** `scripts/validate-metal.sh` has a new `-reprod` section.
+For each of the nine non-bonded flavours, it compares the reproducible GPU
+mode with the CPU: LJ and Coulomb energies over a trajectory, every atom's
+force at step 0, and the step-0 pressure, which checks the shift-force
+reduction through the virial. It then repeats the runs and requires
+identical energy files and identical forces. All flavours pass. Relative
+energy differences are at most 7×10⁻⁶ and RMS relative force differences
+at most 1.9×10⁻⁶. Pressures are within 0.12 bar of the CPU, against a
+tolerance of 0.5 bar. Step-0 energies printed in the log match the float
+GPU kernel to all six printed digits. The 104 tests of the GROMACS suite
+pass.
+
+**Speed** (ns/day; median of 3 runs of 2000 steps, `-ntomp 6`; M4 Pro).
+With `-reprod`, PME and the update run on the CPU, so the float column uses
+the same layout (`-nb gpu -pme cpu -update cpu`):
+
+| System | GPU float | GPU `-reprod` | CPU `-reprod` (upstream) |
+|---|---|---|---|
+| 12k waters | 105.1 | 98.7 (0.94×) | 55.5 |
+| 97k waters | 27.8 | 27.5 (0.99×) | 10.6 |
+| Lysozyme, 102k atoms | 24.0 | 22.3 (0.93×) | 9.2 |
+
+The fixed-point sums make the kernel itself 13–17% slower (phase 9). With
+PME on the CPU, the GPU waits for the CPU part of the step, which hides most
+of that, so `-reprod -nb gpu` costs 1–7% here. It runs 1.8–2.6× faster than
+`-reprod` without a GPU, the only choice upstream offers.
+
+**Limits.** The output is reproducible on the same machine, binary and
+thread count. Fixed point is not used to make results match other GPUs or
+the CPU, which sum in other orders. A run with more than one rank
+(`-ntmpi` > 1) also adds the non-local forces in fixed point, but that
+case has not been tested for reproducibility.
+
+## Phase 11 details
+
+Phase 11 extends phase 10's reproducible mode to PME. In phase 10, `-reprod`
+kept PME on the CPU, and the CPU half of the step set the speed. Now
+`-reprod -nb gpu` runs PME on the GPU too: with `-pme auto` (the default) for
+Coulomb PME, and with `-pme gpu` or `-pmefft cpu` when asked. Bonded
+interactions, the update and the free-energy non-bonded kernels still add
+with float atomics, so they stay on the CPU, and asking for them on the GPU
+is still an error.
+
+Of the PME kernels, two add with float atomics. Spreading adds each atom's
+charge to 64 grid points, and the solve kernel adds each threadgroup's
+energy and virial to 7 global values. Gather and the FFT have no atomics: each
+atom's force is summed by fixed lanes, and each FFT output by a fixed
+sequence of butterflies.
+
+- *Spreading* adds to a fixed-point grid. Each grid point is two 32-bit
+  integers, a high word in units of 2⁻¹⁶ and a low word in units of 2⁻³². A
+  value is scaled by 2¹⁶, which is exact, then split as
+  `hi = trunc(s)`, `lo = round((s − hi)·2¹⁶)`. Only the rounding of `lo` is
+  inexact, by at most 2⁻³³, which is finer than float precision for grid
+  values above about 10⁻³. The high word holds grid values up to 2¹⁵. The low word
+  would overflow only after 32,768 additions to one grid point in a step, and
+  a point gets one addition per atom whose 4×4×4 stencil covers it (about
+  ten in water at the usual 0.12 nm spacing).
+- *Conversion.* `pmeFixedGridToFloat` writes the fixed-point grid to the
+  float grid and zeroes it for the next step. It runs after spreading and
+  before anything reads the grid: the FFT, or the copy to the host when
+  `-pmefft cpu` runs the FFT on the CPU.
+- *Solve energy and virial.* With `-reprod`, each threadgroup of the solve
+  kernel writes its 7 sums to its own slot. `pmeReduceSolveSlots` then adds
+  the slots in a fixed order, in one threadgroup with a fixed tree.
+
+As in phase 10, a function constant selects the mode. `mdrun` sets it before
+the PME program is built, so the default kernels are unchanged.
+
+**Reproducibility.** Three runs each, comparing MD5s of the energy file
+(and of the final coordinates for the first):
+
+| System | PME | Energy file |
+|---|---|---|
+| 12k waters, 500 steps | all on the GPU, `-reprod` | identical ×3 (coordinates identical too) |
+| 12k waters, 500 steps | all on the GPU, float | 3 different |
+| 12k waters, 300 steps | spread and gather on the GPU, FFT on the CPU, `-reprod` | identical ×3 |
+| Perturbed charges (two grids), 300 steps | all on the GPU, `-reprod` | identical ×3 |
+
+**Validation.** `scripts/validate-metal.sh` has a new section, "-reprod,
+PME GPU". For the five flavours with Coulomb PME, it compares reciprocal
+energies over the trajectory, every atom's force and the pressure at step 0
+with the CPU. It then repeats the runs and requires identical bytes. All
+pass, and the accuracy is that of the float PME kernels: reciprocal energy
+within 5.8×10⁻⁶, RMS relative force within 2.2×10⁻⁶, and pressure within
+0.12 bar. Phase 10's `-reprod` section now pins `-pme cpu`, so it still
+checks the non-bonded kernels alone. Energies of the perturbed system match
+the float kernels to all printed digits. The 104 tests pass.
+
+**Speed** (ns/day; median of 3 runs of 2000 steps, `-ntomp 6`, `-notunepme`;
+M4 Pro). "Float" runs the same tasks on the GPU as `-reprod` does
+(`-nb gpu -pme gpu -bonded cpu -update cpu`):
+
+| System | Float | `-reprod`, PME on GPU | `-reprod`, PME on CPU (phase 10) |
+|---|---|---|---|
+| 12k waters | 111.8 | 95.5 (0.85×) | 95.3 |
+| 97k waters | 42.3 | 40.8 (0.96×) | 27.1 |
+| Lysozyme, 102k atoms | 35.6 | 34.9 (0.98×) | 21.6 |
+
+For the two large systems, `-reprod` is now 1.5× and 1.6× faster than in
+phase 10, and 3.8× faster than `-reprod` without a GPU (10.6 and 9.2 ns/day,
+from phase 10). For 12k waters, the CPU update limits the step, so moving
+PME changes nothing. The float run there varied from 100 to 114 ns/day, so
+its 0.85× is uncertain.
+
+**What is left.** A float run with everything on the GPU reaches
+66.7 ns/day for lysozyme, against 34.9 with `-reprod`. The gap is the
+update and the bonded interactions, which `-reprod` keeps on the CPU. The
+update kernels and the bonded kernel would need the same treatment:
+fixed-point sums where they add forces or virial with atomics.
