@@ -1,0 +1,530 @@
+From e3bf048a8ed26221c41044319b3e29db03b62b51 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 07:31:31 +0530
+Subject: [PATCH] Metal: reproducible non-bonded kernels for mdrun -reprod
+
+mdrun -reprod now allows -nb gpu on Metal. The non-bonded kernel then
+sums forces in fixed point with 32-bit integer atomics, a high and a low
+word per force component, and writes each SIMD-group's energies and shift
+force to its own slot. Three small kernels, in the same command buffer,
+add the fixed-point forces to the float force buffer and sum the slots
+in a fixed order. The results do not depend on the order in which
+threadgroups run, so identical runs give identical output.
+
+The other Metal GPU tasks (PME, bonded, update, free-energy kernels)
+still sum with float atomics, so with -reprod they stay on the CPU, and
+asking for them on the GPU is an error. Without -nb gpu, -reprod keeps
+upstream's behaviour and runs non-bonded interactions on the CPU.
+
+With PME and update on the CPU in both cases, -reprod costs 1-7% against
+the float GPU kernel, and runs 1.8-2.6x faster than -reprod with
+non-bonded on the CPU (12k and 97k waters, solvated lysozyme; M4 Pro).
+---
+ src/gromacs/mdrun/runner.cpp                  |  19 +++
+ src/gromacs/nbnxm/gpu_data_mgmt.h             |   6 +
+ src/gromacs/nbnxm/metal/nbnxm_metal.cpp       | 120 ++++++++++++--
+ .../nbnxm/metal/nbnxm_metal_kernels.metal     | 156 +++++++++++++++++-
+ src/gromacs/nbnxm/metal/nbnxm_metal_types.h   |  12 ++
+ src/gromacs/taskassignment/decidegpuusage.cpp |  10 +-
+ 6 files changed, 305 insertions(+), 18 deletions(-)
+
+diff --git a/src/gromacs/mdrun/runner.cpp b/src/gromacs/mdrun/runner.cpp
+index 4c6435f..2a19253 100644
+--- a/src/gromacs/mdrun/runner.cpp
++++ b/src/gromacs/mdrun/runner.cpp
+@@ -863,6 +863,25 @@ int Mdrunner::mdrunner()
+     auto pmeFftTarget      = findTaskTarget(pme_fft_opt);
+     auto bondedTarget      = findTaskTarget(bonded_opt);
+     auto updateTarget      = findTaskTarget(update_opt);
++#if GMX_GPU_METAL
++    if (mdrunOptions.reproducible)
++    {
++        // Of the Metal GPU tasks, only the non-bonded kernels (without free-energy
++        // perturbation) can sum in an order-independent way; the others stay on the CPU.
++        if (pmeTarget == TaskTarget::Gpu || bondedTarget == TaskTarget::Gpu
++            || updateTarget == TaskTarget::Gpu || nonbondedFeTarget == TaskTarget::Gpu)
++        {
++            gmx_fatal(FARGS,
++                      "With -reprod, only non-bonded interactions can run on a Metal GPU. "
++                      "Do not set -pme, -bonded, -update or -nbfe to gpu.");
++        }
++        pmeTarget         = TaskTarget::Cpu;
++        bondedTarget      = TaskTarget::Cpu;
++        updateTarget      = TaskTarget::Cpu;
++        nonbondedFeTarget = TaskTarget::Cpu;
++    }
++    setMetalNonbondedReproducible(mdrunOptions.reproducible);
++#endif
+ 
+     FILE* fplog = nullptr;
+     // If we are appending, we don't write log output because we need
+diff --git a/src/gromacs/nbnxm/gpu_data_mgmt.h b/src/gromacs/nbnxm/gpu_data_mgmt.h
+index 340c4e2..6dffd6b 100644
+--- a/src/gromacs/nbnxm/gpu_data_mgmt.h
++++ b/src/gromacs/nbnxm/gpu_data_mgmt.h
+@@ -83,6 +83,12 @@ void copy_gpu_fepparams(
+         int gmx_unused       nLambda,
+         const EnumerationArray<FreeEnergyPerturbationCouplingType, std::vector<double>> gmx_unused& all_lambda) GPU_FUNC_TERM;
+ 
++#if GMX_GPU_METAL
++/*! \brief Makes the Metal non-bonded kernels sum forces, energies and shift
++ * forces in an order-independent way, for mdrun -reprod. Call before gpu_init(). */
++void setMetalNonbondedReproducible(bool reproducible);
++#endif
++
+ /** Initializes the data structures related to GPU nonbonded calculations. */
+ GPU_FUNC_QUALIFIER
+ NbnxmGpu* gpu_init(const DeviceStreamManager gmx_unused& deviceStreamManager,
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+index 6ba0130..b8d1a73 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+@@ -29,6 +29,7 @@
+ #include "gromacs/nbnxm/nbnxm_gpu.h"
+ #include "gromacs/nbnxm/nbnxm_gpu_buffer_ops_internal.h"
+ #include "gromacs/nbnxm/nbnxm_gpu_data_mgmt.h"
++#include "gromacs/pbcutil/ishift.h"
+ #include "gromacs/utility/exceptions.h"
+ #include "gromacs/utility/fatalerror.h"
+ #include "gromacs/utility/gmxassert.h"
+@@ -45,6 +46,10 @@ namespace
+ {
+ 
+ constexpr int c_threadsPerBlock = 64; // 8x8: one i-cluster x one j-cluster
++constexpr int c_reproducibleThreads = 256; // must match c_reduceThreads in the kernels
++
++//! Set by mdrun -reprod, read by gpu_init
++bool s_reproducible = false;
+ 
+ //! Kernel electrostatics flavour (0 = cut-off, 1 = RF, 2 = analytical Ewald).
+ int elecFlavour(ElecType e)
+@@ -69,7 +74,8 @@ bool isTwinCut(ElecType e)
+ void* getPipeline(NbnxmGpu* nb, bool pruneOnly, int elec, int vdw, bool twin, bool energies, bool prune, bool freshList)
+ {
+     const int key = pruneOnly ? (1 << 20) | int(freshList)
+-                              : elec | (vdw << 2) | (int(twin) << 6) | (int(energies) << 7) | (int(prune) << 8);
++                              : elec | (vdw << 2) | (int(twin) << 6) | (int(energies) << 7) | (int(prune) << 8)
++                                        | (int(nb->reproducible) << 9);
+     auto it = nb->pipelines.find(key);
+     if (it != nb->pipelines.end())
+     {
+@@ -78,6 +84,7 @@ void* getPipeline(NbnxmGpu* nb, bool pruneOnly, int elec, int vdw, bool twin, bo
+     const metal::FunctionConstant constants[] = {
+         { 0, false, elec },   { 1, false, vdw },         { 2, true, int(twin) },
+         { 3, true, int(energies) }, { 4, true, int(prune) }, { 5, true, int(freshList) },
++        { 6, true, int(nb->reproducible) },
+     };
+     void* pso = metal::makePipeline(nb->library,
+                                     pruneOnly ? "nbnxm_prune" : "nbnxm_kernel",
+@@ -230,6 +237,40 @@ void gpu_launch_kernel_pruneonly(NbnxmGpu* nb, const InteractionLocality iloc, c
+     }
+ }
+ 
++//! A pipeline of one of the reproducible-mode helper kernels, which take no function constants.
++void* getHelperPipeline(NbnxmGpu* nb, const char* name, int key)
++{
++    auto it = nb->pipelines.find(key);
++    if (it == nb->pipelines.end())
++    {
++        it = nb->pipelines.emplace(key, metal::makePipeline(nb->library, name, nullptr, 0, 32, c_reproducibleThreads))
++                     .first;
++    }
++    return it->second;
++}
++
++//! Makes the reproducible-mode buffers big enough; a new force buffer starts zeroed.
++void ensureReproducibleBuffers(NbnxmGpu* nb, int numEntries, const DeviceStream& deviceStream)
++{
++    const int numComponents = 3 * nb->atdat->numAtomsAlloc;
++    if (nb->fFixedNumComponents < numComponents)
++    {
++        freeDeviceBuffer(&nb->fFixed);
++        allocateDeviceBuffer(&nb->fFixed, 2 * numComponents, *nb->deviceContext_);
++        clearDeviceBufferAsync(&nb->fFixed, 0, 2 * numComponents, deviceStream);
++        nb->fFixedNumComponents = numComponents;
++    }
++    if (nb->slotsNumEntries < numEntries)
++    {
++        const int numAlloc = numEntries + numEntries / 4;
++        freeDeviceBuffer(&nb->energySlots);
++        freeDeviceBuffer(&nb->fShiftSlots);
++        allocateDeviceBuffer(&nb->energySlots, 2 * 2 * numAlloc, *nb->deviceContext_);
++        allocateDeviceBuffer(&nb->fShiftSlots, 2 * 3 * numAlloc, *nb->deviceContext_);
++        nb->slotsNumEntries = numAlloc;
++    }
++}
++
+ void gpu_launch_kernel(NbnxmGpu* nb, const StepWorkload& stepWork, const InteractionLocality iloc)
+ {
+     NBAtomDataGpu*      adat         = nb->atdat;
+@@ -275,13 +316,20 @@ void gpu_launch_kernel(NbnxmGpu* nb, const StepWorkload& stepWork, const Interac
+                             stepWork.computeEnergy,
+                             doPrune,
+                             false);
++    const bool reproducible = nb->reproducible;
++    if (reproducible)
++    {
++        ensureReproducibleBuffers(nb, plist->numSci, deviceStream);
++    }
++
+     // Unused optional bindings must still be valid buffers; xq stands in for them.
++    // In reproducible mode the outputs are the fixed-point forces and the per-SIMD-group slots.
+     const metal::KernelArg args[] = {
+         buf(adat->xq),
+-        buf(adat->f),
+-        buf(adat->eLJ),
++        reproducible ? buf(nb->fFixed) : buf(adat->f),
++        reproducible ? buf(nb->energySlots) : buf(adat->eLJ),
+         buf(adat->eElec),
+-        buf(adat->fShift),
++        reproducible ? buf(nb->fShiftSlots) : buf(adat->fShift),
+         buf(adat->atomTypes, adat->xq),
+         buf(adat->ljComb, adat->xq),
+         buf(adat->shiftVec),
+@@ -292,13 +340,54 @@ void gpu_launch_kernel(NbnxmGpu* nb, const StepWorkload& stepWork, const Interac
+         buf(plist->excl),
+         bytes(params),
+     };
+-    metal::dispatch(deviceStream.stream(),
+-                    pso,
+-                    args,
+-                    std::size(args),
+-                    plist->numSci,
+-                    c_threadsPerBlock,
+-                    bDoTime ? timers->interaction[iloc].nb_k.fetchNextEvent() : nullptr);
++    void** timingEvent = bDoTime ? timers->interaction[iloc].nb_k.fetchNextEvent() : nullptr;
++    if (!reproducible)
++    {
++        metal::dispatch(deviceStream.stream(), pso, args, std::size(args), plist->numSci, c_threadsPerBlock, timingEvent);
++    }
++    else
++    {
++        // The kernel, then the order-independent reductions, as one command buffer.
++        const int              numComponents   = 3 * adat->numAtoms;
++        const int              numSlots        = 2 * plist->numSci;
++        const int              fShiftDims[2]   = { plist->numSci, c_numShiftVectors };
++        const metal::KernelArg fixedToFArgs[]  = { buf(nb->fFixed), buf(adat->f), bytes(numComponents) };
++        const metal::KernelArg energiesArgs[]  = { buf(nb->energySlots), buf(adat->eLJ), buf(adat->eElec), bytes(numSlots) };
++        const metal::KernelArg fShiftArgs[]    = { buf(nb->fShiftSlots), buf(plist->sci), buf(adat->fShift), bytes(fShiftDims) };
++        metal::Dispatch        dispatches[4];
++        int                    numDispatches   = 0;
++        auto add = [&](void* pipeline, const metal::KernelArg* a, int numArgs, size_t groups, size_t threads) {
++            metal::Dispatch& d = dispatches[numDispatches++];
++            d.pipeline         = pipeline;
++            d.args             = a;
++            d.numArgs          = numArgs;
++            d.groups[0]        = groups;
++            d.threads[0]       = threads;
++        };
++        add(pso, args, std::size(args), plist->numSci, c_threadsPerBlock);
++        add(getHelperPipeline(nb, "nbnxm_fixed_to_f", 1 << 23),
++            fixedToFArgs,
++            std::size(fixedToFArgs),
++            divideRoundUp(numComponents, c_reproducibleThreads),
++            c_reproducibleThreads);
++        if (stepWork.computeEnergy)
++        {
++            add(getHelperPipeline(nb, "nbnxm_reduce_energies", (1 << 23) + 1),
++                energiesArgs,
++                std::size(energiesArgs),
++                1,
++                c_reproducibleThreads);
++        }
++        if (stepWork.computeVirial)
++        {
++            add(getHelperPipeline(nb, "nbnxm_reduce_fshift", (1 << 23) + 2),
++                fShiftArgs,
++                std::size(fShiftArgs),
++                divideRoundUp(3 * c_numShiftVectors, c_reproducibleThreads),
++                c_reproducibleThreads);
++        }
++        metal::dispatchSequence(deviceStream.stream(), dispatches, numDispatches, timingEvent);
++    }
+ 
+     if (bDoTime)
+     {
+@@ -448,8 +537,14 @@ void gpu_launch_free_energy_kernel(NbnxmGpu*                 nb,
+     }
+ }
+ 
++void setMetalNonbondedReproducible(bool reproducible)
++{
++    s_reproducible = reproducible;
++}
++
+ void gpu_init_platform_specific(NbnxmGpu* nb)
+ {
++    nb->reproducible = s_reproducible;
+     nb->library = metal::compileLibrary(c_nbnxmMetalKernelSource);
+     // Build the prune pipelines up front so their compile time does not land in a timed step.
+     getPipeline(nb, true, 0, 0, false, false, false, true);
+@@ -463,6 +558,9 @@ void gpu_free_platform_specific(NbnxmGpu* nb)
+         metal::releaseObject(entry.second);
+     }
+     nb->pipelines.clear();
++    freeDeviceBuffer(&nb->fFixed);
++    freeDeviceBuffer(&nb->energySlots);
++    freeDeviceBuffer(&nb->fShiftSlots);
+     metal::releaseObject(nb->library);
+     nb->library = nullptr;
+     if (nb->fepLibrary != nullptr)
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+index 2023350..b4b32c9 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+@@ -12,6 +12,13 @@
+  *  matching the two "warps" of the CUDA/OpenCL kernels and the pair-list split.
+  *  Kernel flavours are selected with function constants instead of macros.
+  *
++ *  With kReproducible (mdrun -reprod), the kernel's results do not depend on the
++ *  order in which threadgroups run: forces are summed in fixed point with
++ *  32-bit integer atomics (see atomicAddFixed), and each SIMD-group writes its
++ *  energies and shift force to its own slot, which nbnxm_reduce_energies and
++ *  nbnxm_reduce_fshift then sum in a fixed order. nbnxm_fixed_to_f adds the
++ *  fixed-point forces to the float force buffer. Float atomics are faster here.
++ *
+  *  The source is embedded in libgromacs and compiled at run time.
+  *
+  *  \ingroup module_nbnxm
+@@ -28,6 +35,7 @@ constant bool kVdwCutoffCheck [[function_constant(2)]]; // twin cut-off (rvdw <
+ constant bool kCalcEnergies  [[function_constant(3)]];
+ constant bool kPrune         [[function_constant(4)]]; // fused prune against rlistOuter
+ constant bool kFreshList     [[function_constant(5)]]; // prune-only kernel: first pass
++constant bool kReproducible  [[function_constant(6)]]; // order-independent sums, see above
+ 
+ constant constexpr int   c_clSize          = 8;
+ constant constexpr int   c_numClPerSupercl = 8;
+@@ -147,6 +155,45 @@ static inline void atomicAdd3(device atomic_float* f, int a, float3 v)
+     atomic_fetch_add_explicit(&f[3 * a + 2], v.z, memory_order_relaxed);
+ }
+ 
++/* Fixed-point forces for kReproducible: each component is a pair of int32
++ * sums, a high word in kJ/mol/nm and a low word in units of 2^-16 kJ/mol/nm. A
++ * value v is split as hi = trunc(v), lo = round((v - hi) * 2^16); the
++ * subtraction is exact in float and |lo| <= 2^16, so the low sum cannot overflow
++ * for fewer than 32768 additions per component per step, and the high sum
++ * covers |f| up to 2^31 kJ/mol/nm. Each addition is rounded to 2^-17 kJ/mol/nm;
++ * integer sums do not depend on the order of the additions. */
++constant constexpr float c_fixedLoScale = 65536.0f;
++
++static inline void atomicAddFixed(device atomic_int* fFixed, int k, float v)
++{
++    const float hi = trunc(v);
++    const int   lo = int(rint((v - hi) * c_fixedLoScale));
++    if (lo != 0)
++    {
++        atomic_fetch_add_explicit(&fFixed[2 * k + 1], lo, memory_order_relaxed);
++    }
++    if (hi != 0.0f)
++    {
++        atomic_fetch_add_explicit(&fFixed[2 * k], int(hi), memory_order_relaxed);
++    }
++}
++
++//! Adds \p v to the force of atom \p a: float atomics, or fixed point with kReproducible.
++static inline void addForce(device atomic_float* f, int a, float3 v)
++{
++    if (kReproducible)
++    {
++        device atomic_int* fFixed = reinterpret_cast<device atomic_int*>(f);
++        atomicAddFixed(fFixed, 3 * a, v.x);
++        atomicAddFixed(fFixed, 3 * a + 1, v.y);
++        atomicAddFixed(fFixed, 3 * a + 2, v.z);
++    }
++    else
++    {
++        atomicAdd3(f, a, v);
++    }
++}
++
+ static inline float3 loadShift(device const float* shiftVec, int s)
+ {
+     return float3(shiftVec[3 * s], shiftVec[3 * s + 1], shiftVec[3 * s + 2]);
+@@ -402,7 +449,7 @@ kernel void nbnxm_kernel(device const float4*   xq        [[buffer(0)]],
+             }
+             // j-force: sum the 8 i-atom contributions held by the 8 lanes of this tidxj.
+             fcj = reduceOverTidxi(fcj);
+-            if (tidxi == 0) { atomicAdd3(f, aj, fcj); }
++            if (tidxi == 0) { addForce(f, aj, fcj); }
+         }
+         if (kPrune && lane == 0)
+         {
+@@ -418,11 +465,24 @@ kernel void nbnxm_kernel(device const float4*   xq        [[buffer(0)]],
+         const float3 v = reduceOverTidxj(fci[i]);
+         if (lane < uint(c_clSize))
+         {
+-            atomicAdd3(f, (sci * c_numClPerSupercl + i) * c_clSize + tidxi, v);
++            addForce(f, (sci * c_numClPerSupercl + i) * c_clSize + tidxi, v);
+         }
+         fShiftBuf += v;
+     }
+-    if (nbp.calcFshift != 0 && nbSci.shift != c_centralShift)
++    if (kReproducible && nbp.calcFshift != 0)
++    {
++        // One slot per SIMD-group, summed by nbnxm_reduce_fshift; the central shift adds nothing.
++        fShiftBuf = reduceOverTidxi(fShiftBuf);
++        if (lane == 0)
++        {
++            device float* slot = reinterpret_cast<device float*>(fShift) + 3 * (2 * bidx + widx);
++            const float3  v    = (nbSci.shift != c_centralShift) ? fShiftBuf : float3(0.0f);
++            slot[0]            = v.x;
++            slot[1]            = v.y;
++            slot[2]            = v.z;
++        }
++    }
++    else if (nbp.calcFshift != 0 && nbSci.shift != c_centralShift)
+     {
+         fShiftBuf = reduceOverTidxi(fShiftBuf);
+         if (lane == 0) { atomicAdd3(fShift, nbSci.shift, fShiftBuf); }
+@@ -434,10 +494,96 @@ kernel void nbnxm_kernel(device const float4*   xq        [[buffer(0)]],
+         eEl = simd_sum(eEl);
+         if (lane == 0)
+         {
+-            atomic_fetch_add_explicit(eLJ, eLj, memory_order_relaxed);
+-            atomic_fetch_add_explicit(eElec, eEl, memory_order_relaxed);
++            if (kReproducible)
++            {
++                // One slot per SIMD-group, summed by nbnxm_reduce_energies
++                device float* slot = reinterpret_cast<device float*>(eLJ) + 2 * (2 * bidx + widx);
++                slot[0]            = eLj;
++                slot[1]            = eEl;
++            }
++            else
++            {
++                atomic_fetch_add_explicit(eLJ, eLj, memory_order_relaxed);
++                atomic_fetch_add_explicit(eElec, eEl, memory_order_relaxed);
++            }
++        }
++    }
++}
++
++/*! kReproducible: adds the fixed-point forces of nbnxm_kernel to the float force
++ * buffer and clears them for the next step; one thread per force component. */
++kernel void nbnxm_fixed_to_f(device int2*  fFixed [[buffer(0)]],
++                             device float* f      [[buffer(1)]],
++                             constant int& n      [[buffer(2)]],
++                             uint          k      [[thread_position_in_grid]])
++{
++    if (int(k) >= n)
++    {
++        return;
++    }
++    const int2 v = fFixed[k];
++    if (v.x != 0 || v.y != 0)
++    {
++        f[k] += float(v.x) + float(v.y) * (1.0f / c_fixedLoScale);
++        fFixed[k] = int2(0);
++    }
++}
++
++constant constexpr int c_reduceThreads = 256;
++
++/*! kReproducible: sums the per-SIMD-group energies of nbnxm_kernel in a fixed
++ * order and adds them to the energy outputs; one threadgroup of c_reduceThreads. */
++kernel void nbnxm_reduce_energies(device const float2* slots [[buffer(0)]],
++                                  device float*        eLJ   [[buffer(1)]],
++                                  device float*        eElec [[buffer(2)]],
++                                  constant int&        n     [[buffer(3)]],
++                                  uint                 t     [[thread_index_in_threadgroup]])
++{
++    threadgroup float2 partial[c_reduceThreads];
++    float2             sum = 0.0f;
++    for (int i = int(t); i < n; i += c_reduceThreads)
++    {
++        sum += slots[i];
++    }
++    partial[t] = sum;
++    for (int stride = c_reduceThreads / 2; stride > 0; stride /= 2)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (int(t) < stride)
++        {
++            partial[t] += partial[t + stride];
++        }
++    }
++    if (t == 0)
++    {
++        eLJ[0] += partial[0].x;
++        eElec[0] += partial[0].y;
++    }
++}
++
++/*! kReproducible: sums the per-SIMD-group shift forces of nbnxm_kernel per shift
++ * vector, in list order; one thread per shift-force component. */
++kernel void nbnxm_reduce_fshift(device const float* slots  [[buffer(0)]],
++                                device const Sci*   plSci  [[buffer(1)]],
++                                device float*       fShift [[buffer(2)]],
++                                constant int2&      dims   [[buffer(3)]], // (number of list entries, number of shifts)
++                                uint                k      [[thread_position_in_grid]])
++{
++    const int shift = int(k) / 3;
++    const int c     = int(k) % 3;
++    if (shift >= dims.y)
++    {
++        return;
++    }
++    float sum = 0.0f;
++    for (int i = 0; i < dims.x; i++)
++    {
++        if (plSci[i].shift == shift)
++        {
++            sum += slots[3 * (2 * i) + c] + slots[3 * (2 * i + 1) + c];
+         }
+     }
++    fShift[k] += sum;
+ }
+ 
+ // Pair-list pruning (GROMACS nbnxn_kernel_prune[_rolling]_opencl).
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+index 0ae288a..0dec8c8 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+@@ -116,6 +116,18 @@ struct NbnxmGpu
+     GpuFepHostData* fephostdata = nullptr;
+     //! staging area where fshift/energies get downloaded
+     NBStagingData nbst;
++    //! Sum in an order-independent way, for mdrun -reprod (see nbnxm_metal_kernels.metal)
++    bool reproducible = false;
++    //! Reproducible mode: fixed-point forces, two int32 per force component; zero between steps
++    DeviceBuffer<int> fFixed;
++    //! Number of force components \ref fFixed has room for
++    int fFixedNumComponents = 0;
++    //! Reproducible mode: energies (LJ, Coulomb) of each SIMD-group, two per pair-list entry
++    DeviceBuffer<float> energySlots;
++    //! Reproducible mode: shift force of each SIMD-group, two per pair-list entry
++    DeviceBuffer<float> fShiftSlots;
++    //! Number of pair-list entries \ref energySlots and \ref fShiftSlots have room for
++    int slotsNumEntries = 0;
+     //! array of atom indices
+     DeviceBuffer<int> atomIndices;
+     //! size of atom indices
+diff --git a/src/gromacs/taskassignment/decidegpuusage.cpp b/src/gromacs/taskassignment/decidegpuusage.cpp
+index 9bc59b7..b875551 100644
+--- a/src/gromacs/taskassignment/decidegpuusage.cpp
++++ b/src/gromacs/taskassignment/decidegpuusage.cpp
+@@ -144,9 +144,13 @@ bool decideWhetherToUseGpusForNonbondedWithThreadMpi(const TaskTarget        non
+                                                      const bool binaryReproducibilityRequested,
+                                                      const int  numRanksPerSimulation)
+ {
++    // The Metal non-bonded kernels have an order-independent mode for -reprod,
++    // used only when -nb gpu asks for it.
++    const bool gpuIsReproducible = GMX_GPU_METAL && nonbondedTarget == TaskTarget::Gpu;
++
+     // First, exclude all cases where we can't run NB on GPUs.
+     if (nonbondedTarget == TaskTarget::Cpu || emulateGpuNonbonded == EmulateGpuNonbonded::Yes
+-        || binaryReproducibilityRequested || !canUseNonbondedOnGpu)
++        || (binaryReproducibilityRequested && !gpuIsReproducible) || !canUseNonbondedOnGpu)
+     {
+         // If the user required NB on GPUs, we issue an error later.
+         return false;
+@@ -458,7 +462,9 @@ bool decideWhetherToUseGpusForNonbonded(const TaskTarget          nonbondedTarge
+         return false;
+     }
+ 
+-    if (binaryReproducibilityRequested)
++    // The Metal non-bonded kernels have an order-independent mode for -reprod,
++    // used only when -nb gpu asks for it.
++    if (binaryReproducibilityRequested && !(GMX_GPU_METAL && nonbondedTarget == TaskTarget::Gpu))
+     {
+         if (nonbondedTarget == TaskTarget::Gpu)
+         {
