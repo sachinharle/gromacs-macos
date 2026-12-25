@@ -1,0 +1,150 @@
+From b0ff37774f7c245126d2c1642ee8649369170d7c Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:01:22 +0530
+Subject: [PATCH] Metal: overlap the half-step kinetic energy with the next
+ step
+
+With the update on a Metal GPU, the step before a global communication
+step computes only the half-step kinetic energy. mdrun copied the
+velocities to the host, waited for them and ran compute_globals before
+launching the next step, so the GPU sat idle for about 144 us: the host
+noticing the copy, the host work and the GPU starting the next commit.
+
+On such steps the velocity copy is now only started. The next step
+waits for it and computes the kinetic energy right after do_force()
+has launched its GPU work, with the same flags and step number, so the
+results are bitwise the same. Nothing reads the kinetic energy or the
+host velocities in between under the conditions used: no search, energy,
+virial, pressure-coupling, COM-removal, replica-exchange or last step,
+one domain, no free energy, shells, box deformation or MD graphs.
+
+GMX_METAL_NO_DEFERRED_EKIN=1 turns it off. Other GPU backends are
+unchanged.
+---
+ src/gromacs/mdrun/md.cpp | 82 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 80 insertions(+), 2 deletions(-)
+
+diff --git a/src/gromacs/mdrun/md.cpp b/src/gromacs/mdrun/md.cpp
+index c823942..060b6f5 100644
+--- a/src/gromacs/mdrun/md.cpp
++++ b/src/gromacs/mdrun/md.cpp
+@@ -40,6 +40,8 @@
+  */
+ #include "gmxpre.h"
+ 
++#include "config.h"
++
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdio>
+@@ -863,6 +865,30 @@ void gmx::LegacySimulator::do_md()
+     }
+ 
+     bool usedMdGpuGraphLastStep = false;
++
++    /* With the update on a Metal GPU, the step before a global communication
++     * step computes only the half-step kinetic energy, which nothing reads
++     * until the compute_globals call of the next step. Waiting for the
++     * velocities and summing them there would leave the GPU idle until the
++     * next step's force work is launched, so instead the velocity copy is
++     * only started there, and the kinetic energy is computed in the next step
++     * right after do_force() has launched its GPU work. This is restricted to
++     * cases where nothing else can read or change the velocities on the host,
++     * the kinetic energy or the atom order in between (see the conditions at
++     * the end of the step). GMX_METAL_NO_DEFERRED_EKIN=1 turns it off.
++     */
++#if GMX_GPU_METAL
++    const bool allowDeferredHalfStepEkin =
++            useGpuForUpdate && !EI_VV(ir->eI) && !haveDDAtomOrdering(*cr_) && !useReplicaExchange
++            && !simulationsShareState && ir->efep == FreeEnergyPerturbationType::No && !ir->bSimTemp
++            && !fr_->haveBoxDeformation && shellfc == nullptr && !simulationWork.useMdGpuGraph
++            && std::getenv("GMX_METAL_NO_DEFERRED_EKIN") == nullptr;
++#else
++    const bool allowDeferredHalfStepEkin = false;
++#endif
++    // The step whose half-step kinetic energy is still to be computed, if any.
++    std::optional<int64_t> deferredHalfStepEkinStep;
++
+     /* and stop now if we should */
+     bLastStep = (bLastStep || (ir->nsteps >= 0 && step_rel > ir->nsteps));
+     while (!bLastStep)
+@@ -1279,6 +1305,39 @@ void gmx::LegacySimulator::do_md()
+                          ddBalanceRegionHandler);
+             }
+ 
++            if (deferredHalfStepEkinStep.has_value())
++            {
++                // The GPU now has this step's force work; compute the previous
++                // step's half-step kinetic energy, with the same flags as the
++                // end of that step would have used.
++                stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
++                SimulationSignaller signaller(&signals, cr_, ms_, false, true);
++                compute_globals(gstat,
++                                cr_->commMyGroup,
++                                ir,
++                                fr_,
++                                ekind_,
++                                makeConstArrayRef(state_->x),
++                                makeConstArrayRef(state_->v),
++                                state_->box,
++                                md,
++                                nrnb_,
++                                &vcm,
++                                wallCycleCounters_,
++                                enerd_,
++                                force_vir,
++                                shake_vir,
++                                total_vir,
++                                pres,
++                                &signaller,
++                                lastbox,
++                                &bSumEkinhOld,
++                                CGLO_TEMPERATURE | CGLO_PRESSURE | CGLO_CONSTRAINT,
++                                *deferredHalfStepEkinStep,
++                                &observablesReducer);
++                deferredHalfStepEkinStep.reset();
++            }
++
+             // VV integrators do not need the following velocity half step
+             // if it is the first step after starting from a checkpoint.
+             // That is, the half step is needed on all other steps, and
+@@ -1755,6 +1814,18 @@ void gmx::LegacySimulator::do_md()
+             // and when algorithms require it.
+             const bool doInterSimSignal = (simulationsShareState && do_per_step(step, nstSignalComm));
+ 
++            // Defer the half-step kinetic energy to the next step (see
++            // allowDeferredHalfStepEkin) only when this step needs nothing
++            // else from compute_globals and the next step is a plain step:
++            // no search (which copies the velocities again), no last step.
++            const bool deferHalfStepEkin =
++                    allowDeferredHalfStepEkin && needHalfStepKineticEnergy && !bGStat && !bCalcEner
++                    && !bCalcVir && !bStopCM && !doInterSimSignal && !bDoReplEx && !bLastStep
++                    && !doParrinelloRahman
++                    && !(ir->pressureCouplingOptions.epc != PressureCoupling::No
++                         && do_per_step(step, ir->pressureCouplingOptions.nstpcouple))
++                    && !(ir->nstlist > 0 && (step + 1) % ir->nstlist == 0);
++
+             if (useGpuForUpdate)
+             {
+                 const bool coordinatesRequiredForStopCM =
+@@ -1776,11 +1847,18 @@ void gmx::LegacySimulator::do_md()
+                 if (bGStat || needHalfStepKineticEnergy || bDoReplEx)
+                 {
+                     stateGpu->copyVelocitiesFromGpu(state_->v, AtomLocality::Local);
+-                    stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
++                    if (!deferHalfStepEkin)
++                    {
++                        stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
++                    }
+                 }
+             }
+ 
+-            if (bGStat || needHalfStepKineticEnergy || doInterSimSignal)
++            if (deferHalfStepEkin)
++            {
++                deferredHalfStepEkinStep = step;
++            }
++            else if (bGStat || needHalfStepKineticEnergy || doInterSimSignal)
+             {
+                 // Since we're already communicating at this step, we
+                 // can propagate intra-simulation signals. Note that
