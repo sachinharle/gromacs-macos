@@ -6,7 +6,7 @@ backend** being developed against upstream GROMACS.
 | Part | What it is | State |
 |---|---|---|
 | **Build kit** (`scripts/`, `cmake/`) | Builds upstream GROMACS for Apple Silicon: ARM NEON SIMD kernels, OpenMP through Homebrew's libomp, FFTW, Accelerate, thread-MPI or Open MPI | works |
-| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 6: non-bonded, PME, update and constraints (`-update gpu`, the default) and bonded interactions (`-bonded gpu`) on the GPU; phase 5 made the GPU step 16% faster at 97k atoms and 42% at 12k; the full GROMACS unit and integration test suite passes on the GPU |
+| **Metal backend** (`patches/`, `metal/`) | A GPU backend for Apple GPUs: `GMX_GPU=Metal` | phase 17: non-bonded, PME, update and constraints (`-update gpu`, the default), bonded interactions (`-bonded gpu`) and free-energy perturbed pairs (`-nbfe gpu`) on the GPU; phase 5 made the GPU step 16% faster at 97k atoms and 42% at 12k, phase 8 made the FFT up to 3× faster on grids with a factor 11 or 13, phases 10–13 added bitwise-reproducible runs (`-reprod`) with every GPU task, free-energy pairs included, at 0.82–0.98× the speed of the default float kernels, and phase 15 made them up to 1.10× faster; phase 17 copies to and from pinned host memory without staging buffers, 1.02–1.27× faster; phase 14 validated runs with several thread-MPI ranks (domain decomposition, a separate PME rank), which also repeat under `-reprod`, though one rank, mdrun's default, is fastest on one GPU; the full GROMACS unit and integration test suite passes on the GPU |
 | **Fork** (`gromacs/` + `patches/`) | Upstream GROMACS pinned as a submodule (**v2026.4**), with this project's changes kept as a rebaseable patch series | 9 patches (the Metal backend) |
 
 ## Quick start (CPU build)
@@ -32,6 +32,7 @@ scripts/bench.sh              # synthetic nonbonded benchmark
 | `--metal` | the Metal GPU backend (installs to `./install-metal`) |
 | `--opencl` | GROMACS' OpenCL GPU path; experimental, Apple has deprecated OpenCL |
 | `--tests` | build and run GROMACS' fast unit tests |
+| `--src DIR`, `--build-dir DIR` | another GROMACS source tree and build directory |
 
 Requirements: macOS on Apple Silicon, Xcode command line tools, Homebrew.
 
@@ -44,7 +45,12 @@ scripts/bootstrap.sh          # applies patches/ onto gromacs/
 scripts/build.sh --metal      # GMX_GPU=Metal, installs to ./install-metal
 install-metal/bin/gmx mdrun -s topol.tpr -nb gpu -pme gpu -update gpu
 scripts/validate-metal.sh     # every GPU kernel flavour vs the CPU
+scripts/ci-gpu.sh             # the whole GPU CI pass: patch, build, all tests, validation
 ```
+
+Hosted CI has no usable GPU. To run the GPU checks on every pull request,
+register a Mac as a self-hosted runner: see
+[docs/ci-self-hosted.md](docs/ci-self-hosted.md).
 
 The validation script compares each non-bonded flavour inside `mdrun`:
 Ewald, RF, cut-off, twin cut-off, force switch, potential switch, LJ-PME,
