@@ -46,6 +46,7 @@ scripts/build.sh --metal      # GMX_GPU=Metal, installs to ./install-metal
 install-metal/bin/gmx mdrun -s topol.tpr -nb gpu -pme gpu -update gpu
 scripts/validate-metal.sh     # every GPU kernel flavour vs the CPU
 scripts/ci-gpu.sh             # the whole GPU CI pass: patch, build, all tests, validation
+scripts/gpu-status.sh --pr N  # that pass on a pull request's commit, posted to it as a check
 ```
 
 To see where the GPU time goes, trace a run and summarize it, or compare two:
@@ -57,7 +58,8 @@ scripts/metal-trace.py compare before.tsv run.tsv
 ```
 
 Hosted CI has no usable GPU. To run the GPU checks on every pull request,
-register a Mac as a self-hosted runner: see
+register a Mac as a self-hosted runner, or run them by hand with
+`scripts/gpu-status.sh`, which posts the result to the pull request: see
 [docs/ci-self-hosted.md](docs/ci-self-hosted.md).
 
 The validation script compares each non-bonded flavour inside `mdrun`:

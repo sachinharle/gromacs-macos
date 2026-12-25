@@ -31,6 +31,31 @@ It uses `~/Library/Caches/gromacs-macos-ci` (or `--root DIR`). A cold run
 builds everything; a run with no changes only re-runs the tests and the
 validation.
 
+## Or post the result to a pull request, without a runner
+
+`scripts/gpu-status.sh` runs the same pass on a pull request's commit and
+posts the result to GitHub as a commit status, so the pull request shows a
+**metal-gpu (local)** check, the same way it would show a workflow's:
+
+```bash
+scripts/gpu-status.sh --pr 24        # the head commit of pull request 24
+scripts/gpu-status.sh                # the pull request of the current branch
+scripts/gpu-status.sh --commit main  # any pushed commit
+```
+
+- It checks out the commit in a scratch worktree and runs that commit's own
+  `scripts/ci-gpu.sh`, so it tests exactly what was pushed, whatever is in
+  your checkout. Commits from before phase 16 have no `ci-gpu.sh` and are
+  refused.
+- The check is **pending** while it runs, then **success** or **failure**,
+  with the first failure in its description. If the script is interrupted,
+  it posts **error**. The full log is in `logs/` in the cache folder.
+- It needs `gh` signed in with write access to the repository; nothing has to
+  be set up on GitHub. `--dry-run` runs the checks and posts nothing.
+- It refuses pull requests from forks, whose code would run on your Mac.
+- Unlike a runner, nothing runs by itself: run it after pushing. A new push
+  to the pull request has no check until you run it again.
+
 ## Set up the runner
 
 You need admin rights on the repository, and on the Mac: Xcode Command Line
