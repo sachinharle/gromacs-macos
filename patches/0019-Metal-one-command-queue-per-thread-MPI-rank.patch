@@ -1,0 +1,110 @@
+From ec3b48c0b577caa2f855737d8dcf1677a350fa75 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Thu, 24 Dec 2026 21:28:02 +0530
+Subject: [PATCH] Metal: one command queue per thread-MPI rank
+
+All GROMACS device streams share one Metal command queue (phase 5), but
+that queue was global to the process. Thread-MPI ranks are threads of
+one process, so with several ranks every rank's GPU work went into the
+same queue, and the GPU ran each rank's work behind the others'. A
+separate PME rank could not overlap with its PP rank.
+
+The shared queue is now per thread, that is per rank: each rank creates
+its streams on its own thread (checked: one queue for one rank, three
+for three). The ranks share no device buffers, since their data passes
+through host memory, so they need no ordering between them. Within a
+rank nothing changes, so the ordering that -reprod relies on still
+holds, and single-rank runs run the same code.
+
+On 98k waters (M4 Pro), one PP rank with a PME rank runs 1.16x faster
+and two PP domains with a PME rank 1.36x (median of 13 interleaved
+runs). Two domains with PME on the CPU and single-rank runs are
+unchanged. -reprod runs in every rank layout give the same bytes as
+before.
+---
+ src/gromacs/gpu_utils/metal_runtime.mm | 41 ++++++++++++++++++--------
+ 1 file changed, 29 insertions(+), 12 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index b48103e..623ea95 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -28,6 +28,7 @@
+ #include <cstring>
+ #include <map>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include "gromacs/utility/exceptions.h"
+@@ -58,6 +59,7 @@
+     std::deque<PendingHostCopy> pending;
+     std::mutex                  mutex;
+     int                         traceId   = 0;
++    int                         sharedRefs = 0; //!< > 0 for a rank's shared stream: the streams using it
+ };
+ 
+ namespace
+@@ -355,10 +357,16 @@ size_t bufferLength(void* buffer)
+  * each wait is a shared-event signal and wait, and on Apple GPUs each such
+  * pair leaves the GPU idle for 30-60 us: at 97k atoms a step had about
+  * 400 us of these bubbles (21% of the step) with separate queues and 130 us
+- * with one queue, which runs 17% faster. */
+-Stream*    s_sharedStream     = nullptr;
+-int        s_sharedStreamRefs = 0;
+-std::mutex s_sharedStreamMutex;
++ * with one queue, which runs 17% faster.
++ *
++ * The queue is shared per thread, that is per thread-MPI rank: each rank
++ * creates its streams on its own thread. Ranks share no device buffers (their
++ * data passes through host memory), so they need no ordering between them,
++ * and with separate queues the GPU can run one rank's work while another
++ * rank waits, e.g. a PME rank's FFTs next to a PP rank's non-bonded kernel.
++ * One queue for all ranks ran each rank's work behind the others'. */
++std::map<std::thread::id, Stream*> s_sharedStreams;
++std::mutex                         s_sharedStreamMutex;
+ 
+ Stream* newStream()
+ {
+@@ -382,24 +390,33 @@ size_t bufferLength(void* buffer)
+         return newStream();
+     }
+     std::lock_guard<std::mutex> lock(s_sharedStreamMutex);
+-    if (!s_sharedStream)
++    Stream*&                    shared = s_sharedStreams[std::this_thread::get_id()];
++    if (!shared)
+     {
+-        s_sharedStream = newStream();
++        shared = newStream();
+     }
+-    s_sharedStreamRefs++;
+-    return s_sharedStream;
++    shared->sharedRefs++;
++    return shared;
+ }
+ 
+ void destroyStream(Stream* stream)
+ {
+-    if (stream && stream == s_sharedStream)
++    if (stream && stream->sharedRefs > 0)
+     {
++        // Possibly from another thread than the one that created it: find it by value.
+         std::lock_guard<std::mutex> lock(s_sharedStreamMutex);
+-        if (--s_sharedStreamRefs == 0)
++        if (--stream->sharedRefs == 0)
+         {
++            for (auto it = s_sharedStreams.begin(); it != s_sharedStreams.end(); ++it)
++            {
++                if (it->second == stream)
++                {
++                    s_sharedStreams.erase(it);
++                    break;
++                }
++            }
+             synchronizeStream(stream);
+-            delete s_sharedStream;
+-            s_sharedStream = nullptr;
++            delete stream;
+         }
+         return;
+     }
