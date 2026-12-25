@@ -52,6 +52,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 21 | Documented cross-queue waits | `gpu_utils/` | **done**: a stream on another queue waits for each earlier unfinished command buffer's own completion event, relying only on documented Metal ordering; markers commit no command buffer in multi-queue mode either (20.8 → 15.8 command buffers per step); no slower (patch `0024`) |
 | 22 | Less host time per step | `gpu_utils/` | **done**: a profile showed the per-step GPU timing read blocking the main thread; GPU timings are now off by default, as with CUDA and SYCL (`GMX_ENABLE_GPU_TIMING=1` turns them on); 1.06–1.13× faster with update on the GPU (patch `0025`) |
 | 23 | Failed command buffers and stuck waits | `gpu_utils/` | **done**: a failed command buffer counts as finished and is reported, even if it never signals; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s), since a GPU fault on this Mac shows as a kernel that never ends; no slower (patch `0026`) |
+| 24 | Overlap the half-step kinetic energy | `mdrun/` | **done**: the GPU idled before PME spread because mdrun waited for the velocities and ran compute_globals between steps, every 5 steps with `tau-t = 0.1`; the step before each communication step now defers its kinetic energy until the next step's GPU work is launched, with bitwise-identical results; 1.07–1.19× faster with update on the GPU (patch `0027`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1995,3 +1996,122 @@ of 5 pairs were 0.95–1.08×. The one below 1, lysozyme with update on the
 GPU (0.95×, 1 of 5 faster), was 1.03× and 6 of 10 faster when run again
 with 10 pairs.
 
+## Phase 24 details
+
+**Where the late PME spread comes from.** Phase 20 left the GPU idle before
+the PME spread kernel in 324 of 900 steps at 12,165 atoms with update on the
+GPU. A new trace of the phase 23 build showed that these steps come in pairs
+every 5 steps, and that each gap is about 144 µs, not 53 µs: 47 ms of a
+350 ms span, 13% of the run. Phases 20 and 22 counted only the time from
+the commit to the GPU start.
+
+The water test systems set `tau-t = 0.1` and `tau-p = 2`, and leave `nsttcouple`
+and `nstpcouple` at their defaults, which GROMACS sets to 10 and 25. mdrun
+communicates globals every 5 steps, the largest common divisor of
+`nstcalcenergy` (100), `nsttcouple` and `nstpcouple`. Leap-frog needs the
+kinetic energy at two half steps, so the step before each such step computes
+the half-step kinetic energy too. On both steps, with update on the GPU, mdrun
+copies the velocities to the host, waits for them, and runs compute_globals
+before it launches the next step. PME spread is already the first GPU work of
+each step, so it cannot be launched any earlier. Each gap at 12,165 atoms:
+
+| Part | Mean |
+|---|---|
+| host notices the velocity copy has finished (phase 20 spin) | 52 µs |
+| host work up to the next step's first commit, mostly compute_globals | 44 µs |
+| from that commit to the GPU starting it | 49 µs |
+
+**What can't be shortened.** A standalone test on the M4 Pro (median of 200,
+small blit command buffers):
+
+| How the work reaches an idle GPU | Commit or signal → GPU start |
+|---|---|
+| plain commit | 43–57 µs |
+| committed earlier behind a command buffer waiting on a shared event, which the host then signals | 44–64 µs |
+| plain commit while another queue keeps the GPU busy | 45.5 µs (47.8 µs with it idle) |
+
+So committing the next step's work early behind an event would not help: the
+GPU takes as long to react to the signal as to the commit. The host-side
+kinetic-energy loop takes 14 µs for 12,165 atoms on a performance core in a
+standalone test, but 28–66 µs on an efficiency core, and mdrun's cycle table
+showed 32–92 µs per call, with 1 to 6 threads, while another job kept about 7
+of the 10 performance cores busy.
+
+**How much the gaps cost.** The 33,675-atom water system with
+`nsttcouple = nstpcouple = 100`, so that globals are communicated every 100
+steps, ran at 291 ns/day against 245 for the default 10 and 25 with update
+on the GPU: 1.19× faster (median of 5 interleaved pairs). That is the most removing the gaps could give.
+
+**The change** (`mdrun/md.cpp`, patch `0027`). Of the two steps in each
+pair, the first, the step before the communication step, computes only the
+half-step kinetic energy. Nothing reads it until compute_globals at the end
+of the next step, which averages the two half steps. On that step mdrun now
+starts the velocity copy but doesn't wait for it, and launches the next step
+straight away. Right after do_force() has launched the next step's GPU work,
+it waits for the copy, which has finished by then, and runs compute_globals
+for the previous step, with the same step number and flags as before. The
+host's kinetic-energy sum now runs while the GPU computes forces.
+
+- The arithmetic and its inputs are unchanged, so results are bitwise the
+  same as before.
+- The deferral is used only when nothing can read or change the kinetic
+  energy or the host velocities in between, and nothing can change the atom
+  order. It applies only with update on the GPU and one domain. It is not
+  used with replica exchange, multiple simulations, free energy, simulated
+  tempering, shells, box deformation or MD graphs. It is
+  also not used when the step itself computes energies, the virial, pressure
+  coupling, COM removal or inter-simulation signals, when it is the last
+  step, or when the next step is a search step.
+- `GMX_METAL_NO_DEFERRED_EKIN=1` turns it off. Only the Metal build
+  (`GMX_GPU_METAL`) uses it; CUDA and SYCL builds are unchanged.
+
+The communication step itself still waits. Its compute_globals also sets the
+stop and checkpoint signals that the next step reads before do_force(). On
+energy steps its results are written out in the same step, and on
+pressure-coupling steps they scale the box and coordinates before the next
+step's forces.
+Deferring it would change when a stop or checkpoint takes effect, so it is
+left as it is.
+
+**Trace** (12,165 atoms, update on the GPU, 1000 steps, single runs on a
+loaded CPU):
+
+| | Phase 23 | Phase 24 |
+|---|---|---|
+| steps with the GPU idle before PME spread | 324 of 900 | 180 of 900 |
+| GPU idle time before them | 46.7 ms | 26.2 ms |
+| GPU idle share of the span | 24.5% | 20.9% |
+| span per step | 388 µs | 336 µs |
+
+The remaining 180 are the communication steps, one in every 5.
+
+**Speed** (ns/day, the same binary with `GMX_METAL_NO_DEFERRED_EKIN=1` and
+without, 10 interleaved pairs of 2000-step runs, non-bonded, PME and update
+on the GPU; another job used about 7 CPU cores throughout):
+
+| System | Deferral off | Deferral on | Ratio (median of pairs) | Faster in |
+|---|---|---|---|---|
+| Lysozyme, 3,775 atoms | 312 | 342 | 1.09× | 7 of 10 |
+| Water, 12,165 atoms | 335 | 419 | 1.19× | 10 of 10 |
+| Water, 33,675 atoms | 222 | 241 | 1.07× | 10 of 10 |
+
+With update on the CPU nothing changes: the deferral is used only with
+update on the GPU.
+
+**Tested.**
+
+- `validate-metal.sh` passes in full, with every `-reprod` case repeating
+  bit for bit, by default and with `GMX_METAL_MULTI_QUEUE=1`.
+- The 104 tests pass.
+- Under `-reprod`, with the deferral on and off, these give bit-identical
+  final coordinates and energy files: 1000 steps of the 12,165-atom water;
+  1003 steps, so that the last step is not a communication step; 1000 steps
+  of lysozyme; and a 502-step run that writes a checkpoint, then a
+  continuation from it to step 1000.
+- Patches 0001–0027 recreate the submodule exactly.
+
+**Still open.** The communication step still leaves the GPU idle for about
+145 µs, in one of every 5 steps with these settings. With `nsttcouple` and
+`nstpcouple` set to 100 in the `.mdp` file, globals are communicated every
+100 steps and nearly all of it goes away (the 1.19× above was measured that
+way, before this change).
