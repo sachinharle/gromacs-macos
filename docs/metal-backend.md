@@ -48,6 +48,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 17 | Zero-copy host transfers | `gpu_utils/` | **done**: pinned host memory is wrapped in no-copy Metal buffers, so copies to and from it need no staging buffer or CPU copy; 1.02–1.27× faster, most with update on the CPU (patch `0021`) |
 | 18 | Fewer command buffers | `gpu_utils/` | **done**: clears and copies share a command buffer with the next kernel, and markers commit no empty command buffer; 10.7 command buffers per step instead of 18.8, 1.13–1.30× faster with update on the GPU (patch `0022`) |
 | 19 | Trace tool | `scripts/`, `docs/` | **done**: `scripts/metal-trace.py` summarizes a `GMX_METAL_TRACE` trace (GPU time per kernel, idle time and its cause, command buffers and host waits per step) and compares two (no patch) |
+| 20 | Faster host waits | `gpu_utils/` | **done**: host waits spin on per-command-buffer completion events instead of blocking, so the host resumes 33–41 µs after the GPU finishes instead of 57–74 µs; fusing PME launches was measured first and would gain about 0.2% (patch `0023`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1650,4 +1651,96 @@ are worth checking before trusting a ratio of spans.
 **Tested** on the traces of phases 14, 17 and 18, a missing file, a file that
 is not a trace, and a trace with no command buffers (each of the last three
 exits with a message).
+
+## Phase 20 details
+
+Phase 20 set out to put PME's spread, FFT, solve and gather into one command
+buffer. The phase 19 trace tool showed this would gain almost nothing. At
+12,165 atoms the GPU was idle before the FFT, solve and gather command
+buffers for 1.2 ms in 900 steps with update on the GPU (1.7 ms with update
+on the CPU): about 1.4 µs per step, 0.2%. Command buffers that are already
+queued start within about a microsecond of each other.
+
+**Where the idle time is.** With update on the GPU, the GPU was idle for 35%
+of the span. In 326 of 900 steps it sat idle before the PME spread kernel,
+about 72 µs each time. The steps before those end with a small device-to-host
+copy that the host waits for:
+
+1. The GPU finishes the copy.
+2. The host resumes 57–74 µs later (the trace's "late wake").
+3. The host commits the next step's spread about 65 µs after that.
+4. The GPU starts it about 60 µs after the commit.
+
+So most of the cost is the wait itself returning late.
+
+**How late each kind of wait returns.** A standalone Metal test on the M4
+Pro, measured from the end of a command buffer's GPU work to the host
+noticing, median of 300:
+
+| Host notices by | Median | p10–p90 |
+|---|---|---|
+| `waitUntilCompleted` | 77 µs | 66–85 µs |
+| spinning on a shared-event value signalled at the end | 49 µs | 48–52 µs |
+| spinning on a word a blit writes at the end | 27 µs | 26–30 µs |
+
+The blit word is fastest. But encoder order inside a command buffer is not
+documented as a guarantee for work that shares no resources, while an
+event's signal is documented to come after all of the command buffer's work.
+Phase 20 uses the event. Neither the signal nor the blit adds measurable GPU
+time (47.1–47.6 µs for a 47.4 µs command buffer).
+
+**Command buffers finish out of order.** In a second test, a short command
+buffer committed after a long independent one started before the long one
+ended in 200 of 200 tries, and its event signal arrived while the long one
+was still running. A later command buffer's signal therefore says nothing
+about earlier ones. Completion status is in order, though: an empty command
+buffer never completed before the long one before it (0 of 200). So the
+waits GROMACS relied on before this phase, which wait for the completion of
+the last command buffer, were sound.
+
+**The change** (`gpu_utils/metal_runtime.mm`, patch `0023`):
+
+- Every command buffer signals its own completion value at its end, on a
+  ring of 256 events per stream (more than the 64 command buffers a queue
+  can have in flight, so a slot is never reused while it is pending).
+- A host wait spins until every command buffer up to the one it waits for
+  has signalled. After `GMX_METAL_SPIN_US` microseconds (default 5000; `0`
+  turns spinning off) it falls back to `waitUntilCompleted` on that command
+  buffer, which is in order.
+- Stream synchronization, markers, synchronous copies, the landing of staged
+  device-to-host copies, and the readiness queries all go through this.
+- In a `GMX_METAL_TRACE` trace, a wait that had to block is labelled
+  `host wait, blocked` (or `host sync, blocked`). The GPU end time of the
+  command buffer waited for is read when the trace is written, since a wait
+  can end on its signal before the command buffer is marked complete.
+
+A first version signalled one event per stream with increasing values, and
+waited for the value to reach the one of the command buffer waited for. The
+out-of-order test showed that was wrong, and it was replaced before any
+measurements were kept.
+
+**Trace** (1000 steps, update on the GPU; host waits ending in spinning, mean
+time from GPU end to host resuming):
+
+| System | Before | After | Waits that blocked (of 645 after warm-up) |
+|---|---|---|---|
+| 12,165 atoms | 57 µs (`host wait`), 70 µs (`host sync`) | 41 µs, 36 µs | 0 |
+| 33,675 atoms | 60 µs, 74 µs | 38 µs, 33 µs | 0 (1 during start-up, a 5 ms wait) |
+
+**Speed.** Being measured: the same binary with `GMX_METAL_SPIN_US=0` and
+without, 10 interleaved pairs of runs. The table will be added here.
+
+`validate-metal.sh` passes in full, with every `-reprod` case repeating bit
+for bit, both by default and with `GMX_METAL_MULTI_QUEUE=1`. The 104 tests
+pass, and `gpu_utils-test` passes with `GMX_METAL_SPIN_US=0`.
+
+**Limits.**
+
+- Spinning keeps one CPU core busy for up to 5 ms per wait. That is the
+  thread that would otherwise sleep in the wait, but on a fully loaded CPU
+  it competes with other work. `GMX_METAL_SPIN_US` sets the limit.
+- The remaining ~35–40 µs is the time the event signal takes to reach the
+  host. The blit word would save about 20 µs more, if Metal guaranteed that
+  ordering.
+- The ~60 µs from commit to GPU start is unchanged.
 
