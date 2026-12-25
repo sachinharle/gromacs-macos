@@ -1,0 +1,157 @@
+From 5867004decc0ea95d79c377441cd0cf8833421e6 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 22 Dec 2026 22:41:54 +0530
+Subject: [PATCH] fft: symmetric radix-11 and radix-13 butterflies in the Metal
+ FFT
+
+The odd-prime Stockham stages were a direct R-point DFT: (R-1)^2 complex
+multiplies, with the twiddles loaded from device memory. For grids with
+a factor 11 or 13 that made every pass compute-bound: at 104^3
+(4 * 2 * 13) the 3D FFT ran at 65 GB/s against about 190 GB/s for the
+power-of-two sizes.
+
+Radix 11 and 13 now pair inputs r and R - r: with a_r = v_r + v_{R-r}
+and b_r = v_r - v_{R-r}, X_k and X_{R-k} share sum_r a_r cos(2 pi r k / R)
+and differ in the sign of i sum_r b_r sin(2 pi r k / R). That is a
+quarter of the real multiplies. The coefficients are literals: R and m
+are compile-time constants, so a switch folds away, while program-scope
+constant tables did not and slowed every size, radix 2 and 4 included.
+
+GPU time per 3D FFT (M4 Pro): 88^3 198 -> 93 us, 104^3 421 -> 135 us;
+the other sizes are unchanged or up to 1.17x faster. The forward
+transform matches a double-precision DFT to about 1e-7 of the largest
+coefficient. FEP run at 104^3: 33.9 -> 41.6 ns/day.
+
+The same butterfly for 3, 5 and 7 made the FFT faster too (84^3 1.5x),
+but slowed the nonbonded kernel running beside it: 12k waters
+(42^3 grid) lost 10% end to end. Those radices keep the direct DFT.
+---
+ src/gromacs/fft/gpu_3dfft_metal_kernels.metal | 101 +++++++++++++++++-
+ 1 file changed, 100 insertions(+), 1 deletion(-)
+
+diff --git a/src/gromacs/fft/gpu_3dfft_metal_kernels.metal b/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+index ea6575f..1634d6c 100644
+--- a/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
++++ b/src/gromacs/fft/gpu_3dfft_metal_kernels.metal
+@@ -10,7 +10,8 @@
+  *  A 3D real-to-complex FFT is three dispatches of fftLinesKernel: R2C along
+  *  z, then C2C along y and x (and the reverse for complex-to-real). Each
+  *  threadgroup loads a few whole lines into threadgroup memory, transforms them
+- *  with a mixed-radix Stockham algorithm (radices 2, 3, 4, 5, 7, 11 and 13;
++ *  with a mixed-radix Stockham algorithm (radices 2, 3, 4, 5, 7, 11 and 13,
++ *  with 11 and 13 as symmetric butterflies with literal coefficients;
+  *  lengths with other prime factors use a direct DFT of the whole line) and
+  *  writes them back.
+  *
+@@ -107,6 +108,92 @@ static inline int dataLineBase(constant FftLinePass& pass, int l, bool input)
+     return input ? l0 * pass.inStride0 + l1 * pass.inStride1 : l0 * pass.outStride0 + l1 * pass.outStride1;
+ }
+ 
++/*! \brief (cos, sin) of 2 pi m / R, for an odd prime R <= 13 and 0 < m < R.
++ *
++ * R and m are compile-time constants where this is called, so the switch
++ * folds to literals; coefficients loaded from a table would not, and were
++ * measurably slower. Only m <= R/2 is tabulated: cos(2 pi (R - m) / R) =
++ * cos(2 pi m / R) and sin(2 pi (R - m) / R) = -sin(2 pi m / R).
++ */
++template<int R>
++static inline float2 rootOfUnity(int m)
++{
++    const bool   upper = 2 * m > R;
++    const int    mm    = upper ? R - m : m;
++    float2       cs    = float2(1.0F, 0.0F);
++    switch (R * 16 + mm)
++    {
++        case 49: cs = float2(-5.000000000e-01F, 8.660254038e-01F); break;
++        case 81: cs = float2(3.090169944e-01F, 9.510565163e-01F); break;
++        case 82: cs = float2(-8.090169944e-01F, 5.877852523e-01F); break;
++        case 113: cs = float2(6.234898019e-01F, 7.818314825e-01F); break;
++        case 114: cs = float2(-2.225209340e-01F, 9.749279122e-01F); break;
++        case 115: cs = float2(-9.009688679e-01F, 4.338837391e-01F); break;
++        case 177: cs = float2(8.412535328e-01F, 5.406408175e-01F); break;
++        case 178: cs = float2(4.154150130e-01F, 9.096319954e-01F); break;
++        case 179: cs = float2(-1.423148383e-01F, 9.898214419e-01F); break;
++        case 180: cs = float2(-6.548607339e-01F, 7.557495744e-01F); break;
++        case 181: cs = float2(-9.594929736e-01F, 2.817325568e-01F); break;
++        case 209: cs = float2(8.854560257e-01F, 4.647231720e-01F); break;
++        case 210: cs = float2(5.680647467e-01F, 8.229838659e-01F); break;
++        case 211: cs = float2(1.205366803e-01F, 9.927088741e-01F); break;
++        case 212: cs = float2(-3.546048870e-01F, 9.350162427e-01F); break;
++        case 213: cs = float2(-7.485107482e-01F, 6.631226582e-01F); break;
++        case 214: cs = float2(-9.709418174e-01F, 2.393156643e-01F); break;
++        default: break;
++    }
++    return upper ? float2(cs.x, -cs.y) : cs;
++}
++
++/*! \brief DFT of odd prime size R, pairing inputs r and R - r.
++ *
++ * With a_r = v_r + v_{R-r} and b_r = v_r - v_{R-r},
++ * X_k = v_0 + sum_r a_r cos(2 pi r k / R) -+ i sum_r b_r sin(2 pi r k / R),
++ * and X_{R-k} takes the other sign: (R-1)^2 real multiplies instead of the
++ * 4 (R-1)^2 of a direct DFT. At 104^3 (radix 13) this made the 3D FFT 3x
++ * faster. R and m are compile-time constants here, so rootOfUnity() folds to
++ * literals.
++ */
++template<int R>
++static inline void oddPrimeButterfly(thread float2* v, bool inverse)
++{
++    constexpr int h = (R - 1) / 2;
++    float2        a[h > 0 ? h : 1], b[h > 0 ? h : 1];
++    float2        sum = v[0];
++#pragma unroll
++    for (int r = 1; r <= h; r++)
++    {
++        a[r - 1] = v[r] + v[R - r];
++        b[r - 1] = v[r] - v[R - r];
++        sum += a[r - 1];
++    }
++    float2 out[R];
++    out[0] = sum;
++#pragma unroll
++    for (int k = 1; k <= h; k++)
++    {
++        float2 sa = v[0];
++        float2 sb = float2(0.0F);
++#pragma unroll
++        for (int r = 1; r <= h; r++)
++        {
++            const int m = (r * k) % R;
++            const float2 w = rootOfUnity<R>(m);
++            sa += a[r - 1] * w.x;
++            sb += b[r - 1] * w.y;
++        }
++        // forward: X_k = sa - i sb, X_{R-k} = sa + i sb; the inverse swaps them
++        const float2 minusISb = float2(sb.y, -sb.x);
++        out[k]                = inverse ? sa - minusISb : sa + minusISb;
++        out[R - k]            = inverse ? sa + minusISb : sa - minusISb;
++    }
++#pragma unroll
++    for (int k = 0; k < R; k++)
++    {
++        v[k] = out[k];
++    }
++}
++
+ /*! \brief One Stockham stage with radix R over all lines of the threadgroup.
+  *
+  * R is a template parameter so that the per-thread arrays stay in registers.
+@@ -170,6 +257,18 @@ static inline void stockhamStage(threadgroup const float2* src,
+             dst[outBase + 2 * Ns] = a0 - a2;
+             dst[outBase + 3 * Ns] = a1 - a3;
+         }
++        else if (R >= 11)
++        {
++            // The symmetric butterfly is used for radix 11 and 13 only. For 3, 5
++            // and 7 it made the FFT itself faster but slowed the nonbonded
++            // kernel running beside it, by 10% end to end for 12k waters (42^3).
++            oddPrimeButterfly<R>(v, inverse);
++#pragma unroll
++            for (int k = 0; k < R; k++)
++            {
++                dst[outBase + k * Ns] = v[k];
++            }
++        }
+         else
+         {
+             // Direct DFT of size R: exp(-+2 pi i r k / R) = twiddle(((r k) mod R) * nOverR)
