@@ -1,0 +1,133 @@
+From f1f9c32548d23203b6b89266c6fdefd94062c9f3 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Thu, 24 Dec 2026 22:55:06 +0530
+Subject: [PATCH] Metal: faster reproducible non-bonded kernel
+
+With -reprod the non-bonded kernel sums forces in fixed point, two
+32-bit integer words per component, so it issues six integer atomics
+per force against three for float. Two changes make that cheaper:
+
+- After the reduction over i-atoms, all eight lanes of a j-atom hold its
+  force; six of them now each add one word (addForceFixedWord), so a
+  SIMD-group adds its four j-forces with one atomic instruction instead
+  of six. Same words and sums as before.
+- The two SIMD-groups' i-forces are added in threadgroup memory, in a
+  fixed order, before one fixed-point addition per i-atom instead of two.
+
+Results stay reproducible but round differently from the previous
+-reprod kernel. The -reprod non-bonded step takes 0.89-0.91x the GPU
+time at 34k-98k atoms. Float kernels are unchanged.
+---
+ .../nbnxm/metal/nbnxm_metal_kernels.metal     | 69 +++++++++++++++++--
+ 1 file changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+index b4b32c9..36e1640 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_kernels.metal
+@@ -14,9 +14,9 @@
+  *
+  *  With kReproducible (mdrun -reprod), the kernel's results do not depend on the
+  *  order in which threadgroups run: forces are summed in fixed point with
+- *  32-bit integer atomics (see atomicAddFixed), and each SIMD-group writes its
+- *  energies and shift force to its own slot, which nbnxm_reduce_energies and
+- *  nbnxm_reduce_fshift then sum in a fixed order. nbnxm_fixed_to_f adds the
++ *  32-bit integer atomics (see atomicAddFixed and addForceFixedWord), and each
++ *  SIMD-group writes its energies and shift force to its own slot, which
++ *  nbnxm_reduce_energies and nbnxm_reduce_fshift then sum in a fixed order. nbnxm_fixed_to_f adds the
+  *  fixed-point forces to the float force buffer. Float atomics are faster here.
+  *
+  *  The source is embedded in libgromacs and compiled at run time.
+@@ -194,6 +194,34 @@ static inline void addForce(device atomic_float* f, int a, float3 v)
+     }
+ }
+ 
++/*! kReproducible: adds word \p word (0..5) of the fixed-point force \p v of atom
++ * \p a: component word / 2, its high word if \p word is even, else its low word,
++ * as in atomicAddFixed. A force has six words; when six lanes that all hold
++ * \p v each add a different word, the six additions go out as one atomic
++ * instruction, as many as with float atomics, instead of six. */
++static inline void addForceFixedWord(device atomic_float* f, int a, float3 v, int word)
++{
++    const int   c  = word >> 1;
++    const float x  = (c == 0) ? v.x : (c == 1) ? v.y : v.z;
++    const float hi = trunc(x);
++    device atomic_int* fFixed = reinterpret_cast<device atomic_int*>(f) + 2 * (3 * a + c);
++    if ((word & 1) == 0)
++    {
++        if (hi != 0.0f)
++        {
++            atomic_fetch_add_explicit(&fFixed[0], int(hi), memory_order_relaxed);
++        }
++    }
++    else
++    {
++        const int lo = int(rint((x - hi) * c_fixedLoScale));
++        if (lo != 0)
++        {
++            atomic_fetch_add_explicit(&fFixed[1], lo, memory_order_relaxed);
++        }
++    }
++}
++
+ static inline float3 loadShift(device const float* shiftVec, int s)
+ {
+     return float3(shiftVec[3 * s], shiftVec[3 * s + 1], shiftVec[3 * s + 2]);
+@@ -449,7 +477,12 @@ kernel void nbnxm_kernel(device const float4*   xq        [[buffer(0)]],
+             }
+             // j-force: sum the 8 i-atom contributions held by the 8 lanes of this tidxj.
+             fcj = reduceOverTidxi(fcj);
+-            if (tidxi == 0) { addForce(f, aj, fcj); }
++            if (kReproducible)
++            {
++                // all 8 lanes of this tidxj hold fcj: 6 of them add one word each
++                if (tidxi < 6) { addForceFixedWord(f, aj, fcj, tidxi); }
++            }
++            else if (tidxi == 0) { addForce(f, aj, fcj); }
+         }
+         if (kPrune && lane == 0)
+         {
+@@ -459,16 +492,42 @@ kernel void nbnxm_kernel(device const float4*   xq        [[buffer(0)]],
+     }
+ 
+     // i-forces: sum over the 4 tidxj of this SIMD-group; both SIMD-groups add atomically.
++    // With kReproducible the two SIMD-groups' sums are first added in threadgroup
++    // memory, always in the same order, so each i-atom gets one fixed-point
++    // addition per threadgroup instead of two.
+     float3 fShiftBuf = 0.0f;
++    threadgroup float4 fciBuf[2 * c_numClPerSupercl * c_clSize];
+     for (int i = 0; i < c_numClPerSupercl; i++)
+     {
+         const float3 v = reduceOverTidxj(fci[i]);
+-        if (lane < uint(c_clSize))
++        if (kReproducible)
++        {
++            if (lane < uint(c_clSize)) { fciBuf[(widx * c_numClPerSupercl + i) * c_clSize + tidxi] = float4(v, 0.0f); }
++        }
++        else if (lane < uint(c_clSize))
+         {
+             addForce(f, (sci * c_numClPerSupercl + i) * c_clSize + tidxi, v);
+         }
+         fShiftBuf += v;
+     }
++    if (kReproducible)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        // each SIMD-group adds 4 of the 8 i-clusters: lane 8 * c + tidxi adds both
++        // words of component c (c < 3) of atom tidxi
++        const int c = int(lane) / c_clSize;
++        if (c < 3)
++        {
++            for (int i = int(widx) * 4; i < int(widx) * 4 + 4; i++)
++            {
++                const int    k = i * c_clSize + tidxi;
++                const float3 v = fciBuf[k].xyz + fciBuf[c_numClPerSupercl * c_clSize + k].xyz;
++                const int    a = (sci * c_numClPerSupercl + i) * c_clSize + tidxi;
++                addForceFixedWord(f, a, v, 2 * c);
++                addForceFixedWord(f, a, v, 2 * c + 1);
++            }
++        }
++    }
+     if (kReproducible && nbp.calcFshift != 0)
+     {
+         // One slot per SIMD-group, summed by nbnxm_reduce_fshift; the central shift adds nothing.

@@ -1,0 +1,169 @@
+From 7bba5dbd36b39b78cde52c18bd84e8859df730ff Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:26:50 +0530
+Subject: [PATCH] Metal: cross-queue waits on each command buffer's completion
+ event
+
+A stream on another queue waited for a marker through one signal on
+the marker stream's shared event, encoded in an empty command buffer
+committed after the marked work. Metal documents a signal as coming
+after its own command buffer's work only, and command buffers on one
+queue overlap, so the wait covered the earlier work only through GPU
+behaviour that is not documented (on an M4 Pro it held in 800 of 800
+tries in a standalone test, and that test read a stale value in 200
+of 200 tries without the wait).
+
+Since every command buffer now signals its own completion event, the
+wait now waits for the event of every command buffer up to the marker
+that has not yet finished, all in one command buffer, and commits none
+when they have all finished. Markers no longer need a command buffer
+of their own in multi-queue mode either, so they record the stream's
+position there too, as on a rank's shared queue. The stream's shared
+event and Marker::value are gone.
+
+In multi-queue mode at 12,165 atoms this takes command buffers per
+step from 20.8 to 15.8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/metal_runtime.h  | 10 +++--
+ src/gromacs/gpu_utils/metal_runtime.mm | 57 +++++++++++++++-----------
+ 2 files changed, 40 insertions(+), 27 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+index 245796a..4071b5a 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.h
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -19,11 +19,14 @@
+  *    command buffer with the work after them (GMX_METAL_NO_BATCHING turns
+  *    this off). Work runs in submission order with Metal's automatic hazard
+  *    tracking.
+- *  - Markers on a rank's shared queue record the last command buffer
+- *    committed instead of committing an empty one.
++ *  - Markers record the stream's position (the command buffers committed
++ *    so far) instead of committing an empty command buffer.
+  *  - Every command buffer signals a completion value at its end. Host waits
+  *    spin on those values for a while (GMX_METAL_SPIN_US) before blocking,
+- *    because a blocking wait returns tens of microseconds late.
++ *    because a blocking wait returns tens of microseconds late. A stream on
++ *    another queue waits for the values of every unfinished command buffer
++ *    up to the marker, since command buffers on one queue overlap and Metal
++ *    documents a signal as coming only after its own command buffer's work.
+  *  - Buffers use shared storage (unified memory).
+  *  - Pinned host memory (pmalloc, which HostVector uses with
+  *    PinningPolicy::PinnedIfSupported) is page-aligned memory wrapped in a
+@@ -127,7 +130,6 @@ void clearBuffer(Stream* stream, void* buffer, size_t offset, size_t bytes);
+ struct Marker
+ {
+     Stream*  stream = nullptr;
+-    uint64_t value  = 0; //!< shared-event value signalled at this point; 0 if none was encoded
+     uint64_t seq    = 0; //!< number of command buffers committed to the stream at the marker
+     //! Retained; the stream's work up to the marker is done when it completes. Null if there was none.
+     void* commandBuffer = nullptr;
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index 7294c4a..9178523 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -64,8 +64,6 @@
+ struct Stream
+ {
+     id<MTLCommandQueue>         queue;
+-    id<MTLSharedEvent>          event;
+-    uint64_t                    eventValue = 0;
+     uint64_t                    seq        = 0; //!< number of command buffers committed
+     id<MTLCommandBuffer>        lastCommitted;
+     std::deque<PendingHostCopy> pending;
+@@ -605,12 +603,11 @@ bool isHostMemoryRegistered(const void* host)
+ {
+     auto* s  = new Stream;
+     s->queue = [device() newCommandQueue];
+-    s->event = [device() newSharedEvent];
+     for (int i = 0; i < c_numCompletionEvents; i++)
+     {
+         s->completionEvents.push_back([device() newSharedEvent]);
+     }
+-    if (!s->queue || !s->event)
++    if (!s->queue)
+     {
+         delete s;
+         GMX_THROW(InternalError("Failed to create a Metal command queue"));
+@@ -914,13 +911,12 @@ Marker markStream(Stream* stream)
+         flushOpenLocked(stream);
+         m.stream = stream;
+         m.marked = true;
+-        if (stream->sharedRefs > 0 && batchingEnabled())
++        if (batchingEnabled())
+         {
+-            /* The rank's shared queue: the streams that wait for this marker on
+-             * the GPU are on the same queue, where they need no wait, and the
+-             * host waits for the last command buffer committed so far. So the
+-             * marker needs no command buffer of its own. A wait from another
+-             * queue (another rank's) signals the shared event then. */
++            /* The host waits for the last command buffer committed so far, and
++             * a stream on another queue waits for the completion events of the
++             * command buffers committed so far (see enqueueWaitForMarker). So
++             * the marker needs no command buffer of its own. */
+             m.seq = stream->seq;
+             if (stream->lastCommitted)
+             {
+@@ -929,8 +925,6 @@ Marker markStream(Stream* stream)
+             return m;
+         }
+         id<MTLCommandBuffer> cb = beginCommandBuffer(stream);
+-        m.value                 = ++stream->eventValue;
+-        [cb encodeSignalEvent:stream->event value:m.value];
+         commitLocked(stream, cb, "marker", nullptr);
+         m.seq           = stream->seq;
+         m.commandBuffer = (__bridge_retained void*)cb;
+@@ -982,23 +976,40 @@ void enqueueWaitForMarker(Stream* waitingStream, const Marker& marker)
+     }
+     @autoreleasepool
+     {
+-        uint64_t value = marker.value;
+-        if (value == 0)
++        /* Wait for the end of every command buffer committed to the marker's
++         * queue up to the marker, each on its own completion event. Metal
++         * documents that a command buffer signals after all of its own work,
++         * not after earlier command buffers on its queue, and command buffers
++         * on one queue overlap. A single signal from the last one would wait
++         * for all of them only through GPU behaviour Metal does not document. */
++        std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> waits;
+         {
+-            // A marker without a signal (see markStream): signal now, after all
+-            // work committed to its queue so far, which includes the marked point.
+             std::lock_guard<std::mutex> lock(marker.stream->mutex);
+-            flushOpenLocked(marker.stream);
+-            id<MTLCommandBuffer> signal = beginCommandBuffer(marker.stream);
+-            value                       = ++marker.stream->eventValue;
+-            [signal encodeSignalEvent:marker.stream->event value:value];
+-            commitLocked(marker.stream, signal, "marker", nullptr);
++            trimInFlightLocked(marker.stream);
++            for (const auto& f : marker.stream->inFlight)
++            {
++                if (f.seq > marker.seq)
++                {
++                    break;
++                }
++                if (!signalled(marker.stream, f))
++                {
++                    waits.emplace_back(marker.stream->completionEvents[f.value % c_numCompletionEvents], f.value);
++                }
++            }
++        }
++        if (waits.empty())
++        {
++            return; // all of it has finished
+         }
+         std::lock_guard<std::mutex> lock(waitingStream->mutex);
+         flushOpenLocked(waitingStream);
+         id<MTLCommandBuffer> cb = beginCommandBuffer(waitingStream);
+-        [cb encodeWaitForEvent:marker.stream->event value:value];
+-        commitLocked(waitingStream, cb, "wait", nullptr);
++        for (const auto& w : waits)
++        {
++            [cb encodeWaitForEvent:w.first value:w.second];
++        }
++        commitLocked(waitingStream, cb, "wait " + std::to_string(waits.size()), nullptr);
+     }
+ }
+ 

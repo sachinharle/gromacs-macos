@@ -1,0 +1,1005 @@
+From 0c5fc7fc32ea3ba5f8518897ec0a920d43f96f66 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 09:17:56 +0530
+Subject: [PATCH] Metal: reproducible bonded and update kernels for mdrun
+ -reprod
+
+With mdrun -reprod, the bonded interactions and the update (leap-frog,
+LINCS, SETTLE) can now run on the Metal GPU too, so every Metal GPU task
+except the free-energy non-bonded kernels has an order-independent mode.
+
+- Bonded: forces, shift forces and energies are summed in fixed point
+  with integer atomics, two 32-bit words per value (units of 1 and
+  2^-16); shift forces and energies are summed per threadgroup first.
+  bondedFixedToFloat adds the sums to the float outputs, in the same
+  command buffer as the bonded kernel.
+- LINCS: constraints sharing an atom are coupled and in one threadgroup,
+  so the constraint with the lowest index sums the corrections to each of
+  its atoms in a fixed order and stores them, instead of every constraint
+  adding with float atomics.
+- LINCS and SETTLE virial: each threadgroup writes its own slot, and
+  reduceVirialSlots sums them in a fixed order.
+
+One switch, gmx::metal::setReproducible(), set by mdrun, now selects the
+mode for all Metal kernels; it replaces the per-module setters of the
+previous two patches. metal::ScratchBuffer holds the per-thread scratch
+buffers. The default kernels are unchanged, and their threadgroup memory
+is the same.
+
+With everything on the GPU, -reprod runs at 0.82-0.87x the speed of the
+float kernels, and 1.15-1.45x faster than -reprod with the update and
+bonded interactions on the CPU (12k and 97k waters, solvated lysozyme;
+M4 Pro).
+---
+ src/gromacs/ewald/pme_gpu_program.h           |   4 -
+ .../ewald/pme_gpu_program_impl_metal.cpp      |  10 +-
+ src/gromacs/gpu_utils/metal_runtime.h         |   9 +
+ src/gromacs/gpu_utils/metal_runtime.mm        |  15 ++
+ src/gromacs/gpu_utils/metalutils.h            |  36 ++++
+ .../listed_forces_gpu_internal_metal.cpp      |  71 ++++++-
+ .../listed_forces_metal_kernels.metal         | 185 ++++++++++++++++--
+ .../mdlib/update_gpu_internal_metal.cpp       |  56 +++++-
+ src/gromacs/mdlib/update_metal_kernels.metal  | 152 +++++++++++++-
+ src/gromacs/mdrun/runner.cpp                  |  19 +-
+ src/gromacs/nbnxm/gpu_data_mgmt.h             |   5 -
+ src/gromacs/nbnxm/metal/nbnxm_metal.cpp       |   9 +-
+ 12 files changed, 507 insertions(+), 64 deletions(-)
+
+diff --git a/src/gromacs/ewald/pme_gpu_program.h b/src/gromacs/ewald/pme_gpu_program.h
+index 3f4f5df..7ef8206 100644
+--- a/src/gromacs/ewald/pme_gpu_program.h
++++ b/src/gromacs/ewald/pme_gpu_program.h
+@@ -60,10 +60,6 @@ struct DeviceInformation;
+  * This includes compiled kernel handles and the warp sizes they
+  * work with.
+  */
+-/*! \brief Metal only: makes the PME kernels of programs built after this call
+- * sum in an order-independent way, for mdrun -reprod. */
+-void setPmeGpuMetalReproducible(bool reproducible);
+-
+ class PmeGpuProgram
+ {
+ public:
+diff --git a/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp b/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+index 01b5060..51d828d 100644
+--- a/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
++++ b/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+@@ -39,9 +39,6 @@
+ namespace
+ {
+ 
+-//! Set by mdrun -reprod, read when a program is built
+-bool s_reproducible = false;
+-
+ //! Threads of the pmeReduceSolveSlots threadgroup; matches c_reduceSlotsThreads in the kernels
+ constexpr int c_reduceSlotsThreads = 256;
+ 
+@@ -90,18 +87,13 @@ void* makePmePipeline(void* library, const char* name, const PmeKernelVariant& v
+ 
+ } // namespace
+ 
+-void setPmeGpuMetalReproducible(bool reproducible)
+-{
+-    s_reproducible = reproducible;
+-}
+-
+ PmeGpuProgramImpl::PmeGpuProgramImpl(const DeviceContext& deviceContext) :
+     deviceContext_(deviceContext)
+ {
+     const DeviceInformation& deviceInfo = deviceContext.deviceInfo();
+     const size_t maxThreads             = static_cast<size_t>(deviceInfo.maxThreadsPerThreadgroup);
+ 
+-    reproducible          = s_reproducible;
++    reproducible          = gmx::metal::reproducible();
+     warpSize_             = c_metalSimdWidth;
+     spreadWorkGroupSize   = std::min(c_spreadMaxWarpsPerBlock * warpSize_, maxThreads);
+     solveMaxWorkGroupSize = std::min(c_solveMaxWarpsPerBlock * warpSize_, maxThreads);
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+index 9e5b1bf..00c8a67 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.h
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -57,6 +57,15 @@ struct DeviceDescription
+ //! Query the default (system) Metal device.
+ DeviceDescription describeDefaultDevice();
+ 
++/*! \brief Makes the GPU kernels set up after this call sum in an order-independent
++ * way, so that identical runs give identical results (mdrun -reprod).
++ *
++ * The non-bonded, PME, bonded and update kernels read it when they build their
++ * pipelines or first launch. */
++void setReproducible(bool reproducible);
++//! Whether setReproducible(true) was called.
++bool reproducible();
++
+ //! The default device as a bridged, unretained id<MTLDevice>. Never released.
+ void* defaultDevice();
+ 
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index 9afc61c..b48103e 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -300,6 +300,21 @@ DeviceDescription describeDefaultDevice()
+     return (__bridge void*)device();
+ }
+ 
++namespace
++{
++bool s_reproducible = false;
++} // namespace
++
++void setReproducible(bool reproducible)
++{
++    s_reproducible = reproducible;
++}
++
++bool reproducible()
++{
++    return s_reproducible;
++}
++
+ void* allocateBuffer(size_t bytes)
+ {
+     // Metal refuses zero-length buffers; GROMACS does allocate empty ones.
+diff --git a/src/gromacs/gpu_utils/metalutils.h b/src/gromacs/gpu_utils/metalutils.h
+index 551e48a..9c855af 100644
+--- a/src/gromacs/gpu_utils/metalutils.h
++++ b/src/gromacs/gpu_utils/metalutils.h
+@@ -78,6 +78,42 @@ private:
+     std::map<std::string, void*> pipelines_;
+ };
+ 
++/*! \brief A device buffer that grows on demand, for scratch data of kernel launches.
++ *
++ * Not thread-safe. Thread-MPI ranks launch from their own threads, so declare
++ * instances thread_local to give each rank its own. Contents are kept when the
++ * buffer does not grow.
++ */
++class ScratchBuffer
++{
++public:
++    ScratchBuffer() = default;
++    ~ScratchBuffer() { releaseBuffer(buffer_); }
++    ScratchBuffer(const ScratchBuffer&)            = delete;
++    ScratchBuffer& operator=(const ScratchBuffer&) = delete;
++
++    /*! \brief Returns a buffer of at least \p bytes. If it has to be allocated and
++     * \p zeroOn is given, the new buffer is zeroed in that stream. */
++    void* get(size_t bytes, Stream* zeroOn = nullptr)
++    {
++        if (bytes > size_)
++        {
++            releaseBuffer(buffer_);
++            size_   = bytes + bytes / 4;
++            buffer_ = allocateBuffer(size_);
++            if (zeroOn)
++            {
++                clearBuffer(zeroOn, buffer_, 0, size_);
++            }
++        }
++        return buffer_;
++    }
++
++private:
++    void*  buffer_ = nullptr;
++    size_t size_   = 0;
++};
++
+ } // namespace metal
+ } // namespace gmx
+ 
+diff --git a/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp b/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp
+index c66fb50..06350d6 100644
+--- a/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp
++++ b/src/gromacs/listed_forces/listed_forces_gpu_internal_metal.cpp
+@@ -15,7 +15,9 @@
+  */
+ #include "gmxpre.h"
+ 
++#include <algorithm>
+ #include <cstddef>
++#include <iterator>
+ 
+ #include "gromacs/gpu_utils/metalutils.h"
+ #include "gromacs/listed_forces/listed_forces_gpu.h"
+@@ -72,16 +74,34 @@ static_assert(fTypesOnGpu[0] == InteractionFunction::Bonds && fTypesOnGpu[1] ==
+                       && fTypesOnGpu[7] == InteractionFunction::LennardJones14,
+               "The Metal bonded kernel needs this order of interaction types");
+ static_assert(c_numShiftVectors == 45 && c_centralShiftIndex == 22, "Shift vectors as in the kernel");
++static_assert(static_cast<int>(InteractionFunction::Count) <= 128,
++              "The kernel sums energies in a threadgroup array of c_maxEnergyTerms = 128 terms");
+ static_assert(c_threadsBondedPerBlock >= 3 * c_numShiftVectors,
+               "The kernel clears and reduces shift forces with one thread per component");
+ 
+-void* bondedPipeline(bool calcVir, bool calcEner)
++metal::KernelLibrary& bondedKernels()
+ {
+     static metal::KernelLibrary s_library(c_listedForcesMetalKernelSource);
+-    return s_library.pipeline(
+-            "bondedKernel", { { 0, true, int(calcVir) }, { 1, true, int(calcEner) } }, c_threadsBondedPerBlock);
++    return s_library;
++}
++
++void* bondedPipeline(bool calcVir, bool calcEner)
++{
++    return bondedKernels().pipeline(
++            "bondedKernel",
++            { { 0, true, int(calcVir) }, { 1, true, int(calcEner) }, { 2, true, int(metal::reproducible()) } },
++            c_threadsBondedPerBlock);
+ }
+ 
++/*! \name Reproducible mode: fixed-point outputs of the bonded kernel, two int32 per
++ * value, zero between launches (see listed_forces_metal_kernels.metal). One set per
++ * thread, as each thread-MPI rank launches from its own thread.
++ * \{ */
++thread_local metal::ScratchBuffer t_fFixed;
++thread_local metal::ScratchBuffer t_fShiftFixed;
++thread_local metal::ScratchBuffer t_vTotFixed;
++//! \}
++
+ } // namespace
+ 
+ template<bool calcVir, bool calcEner>
+@@ -112,7 +132,7 @@ void ListedForcesGpu::Impl::launchKernel()
+ 
+         void* kernel = bondedPipeline(calcVir, calcEner);
+         const auto& b = kernelBuffers_;
+-        const auto args = prepareGpuKernelArguments(kernel,
++        auto        args = prepareGpuKernelArguments(kernel,
+                                                     kernelLaunchConfig_,
+                                                     &params,
+                                                     &b.d_forceParams,
+@@ -128,7 +148,48 @@ void ListedForcesGpu::Impl::launchKernel()
+                                                     &d_xq_,
+                                                     &d_f_,
+                                                     &d_fShift_);
+-        launchGpuKernel(kernel, kernelLaunchConfig_, deviceStream_, nullptr, "bonded_kernel_gpu<calcVir, calcEner>", args);
++        if (!metal::reproducible())
++        {
++            launchGpuKernel(kernel, kernelLaunchConfig_, deviceStream_, nullptr, "bonded_kernel_gpu<calcVir, calcEner>", args);
++        }
++        else
++        {
++            // The kernel adds to fixed-point buffers (arguments 2, 12 and 13: energies,
++            // forces, shift forces), which bondedFixedToFloat then adds to the outputs.
++            metal::Stream* stream          = deviceStream_.stream();
++            const int      numForceFloats  = static_cast<int>(metal::bufferLength(d_f_.handle()) / sizeof(float));
++            const int      numShiftFloats  = 3 * c_numShiftVectors;
++            const int      numEnergies     = static_cast<int>(InteractionFunction::Count);
++            const int      counts[3]       = { numForceFloats, numShiftFloats, numEnergies };
++            metal::KernelArg fFixed, fShiftFixed, vTotFixed, f, fShift, vTot, countsArg;
++            fFixed.buffer      = t_fFixed.get(2 * sizeof(int) * size_t(numForceFloats), stream);
++            fShiftFixed.buffer = t_fShiftFixed.get(2 * sizeof(int) * size_t(numShiftFloats), stream);
++            vTotFixed.buffer   = t_vTotFixed.get(2 * sizeof(int) * size_t(numEnergies), stream);
++            f.buffer           = d_f_.handle();
++            fShift.buffer      = d_fShift_.handle();
++            vTot.buffer        = b.d_vTot.handle();
++            countsArg.bytes    = counts;
++            countsArg.size     = sizeof(counts);
++            args[2].buffer     = vTotFixed.buffer;
++            args[12].buffer    = fFixed.buffer;
++            args[13].buffer    = fShiftFixed.buffer;
++
++            const metal::KernelArg convertArgs[] = { fFixed, f, fShiftFixed, fShift, vTotFixed, vTot, countsArg };
++            const int              threads       = 256;
++            metal::Dispatch        dispatches[2];
++            dispatches[0].pipeline   = kernel;
++            dispatches[0].args       = args.data();
++            dispatches[0].numArgs    = static_cast<int>(args.size());
++            dispatches[0].groups[0]  = kernelLaunchConfig_.gridSize[0];
++            dispatches[0].threads[0] = kernelLaunchConfig_.blockSize[0];
++            dispatches[1].pipeline   = bondedKernels().pipeline("bondedFixedToFloat", {}, threads);
++            dispatches[1].args       = convertArgs;
++            dispatches[1].numArgs    = static_cast<int>(std::size(convertArgs));
++            const int numConvert     = std::max({ numForceFloats, numShiftFloats, numEnergies });
++            dispatches[1].groups[0]  = static_cast<size_t>((numConvert + threads - 1) / threads);
++            dispatches[1].threads[0] = threads;
++            metal::dispatchSequence(stream, dispatches, 2, nullptr);
++        }
+     }
+ 
+     wallcycle_sub_stop(wcycle_, WallCycleSubCounter::LaunchGpuBonded);
+diff --git a/src/gromacs/listed_forces/listed_forces_metal_kernels.metal b/src/gromacs/listed_forces/listed_forces_metal_kernels.metal
+index c6ba1ab..2a87e40 100644
+--- a/src/gromacs/listed_forces/listed_forces_metal_kernels.metal
++++ b/src/gromacs/listed_forces/listed_forces_metal_kernels.metal
+@@ -17,6 +17,11 @@
+  *  Ryckaert-Bellemans dihedrals, improper dihedrals, periodic improper
+  *  dihedrals and LJ-14 pairs.
+  *
++ *  With c_reproducible (mdrun -reprod), results do not depend on the order in
++ *  which threads run: forces, shift forces and energies are summed in fixed
++ *  point with integer atomics, in buffers that bondedFixedToFloat then adds to
++ *  the float outputs.
++ *
+  *  \ingroup module_listed_forces
+  */
+ #include <metal_stdlib>
+@@ -24,6 +29,7 @@ using namespace metal;
+ 
+ constant bool c_calcVir [[function_constant(0)]];
+ constant bool c_calcEner [[function_constant(1)]];
++constant bool c_reproducible [[function_constant(2)]]; // order-independent sums, see above
+ 
+ constant constexpr int   c_numFTypesOnGpu    = 8;
+ constant constexpr int   c_numShiftVectors   = 45;
+@@ -91,6 +97,47 @@ struct IParams
+     float               lj14_c12A() const { return p[1]; }
+ };
+ 
++/* Fixed point for c_reproducible: a value is a pair of int32 sums, a high word
++ * in units of 1 and a low word in units of 1/scale. With hi = trunc(v), the
++ * subtraction v - hi is exact, so only the rounding of the low word is inexact.
++ * Integer sums do not depend on the order of the additions. The scale is 2^16
++ * (forces in kJ/mol/nm, energies in kJ/mol), so the low sums cannot overflow for
++ * fewer than 32768 additions. A force gets one addition per interaction of its
++ * atom; shift forces and energies are summed per threadgroup first, and get one
++ * addition per threadgroup. */
++constant constexpr float c_fixedScale = 65536.0F;
++
++//! Room for the energy terms (InteractionFunction::Count; checked on the host).
++constant constexpr int c_maxEnergyTerms = 128;
++
++//! Device and threadgroup versions (MSL templates do not deduce address spaces).
++static inline void addFixed(device atomic_int* fixed, int k, float v, float scale)
++{
++    const float hi = trunc(v);
++    const int   lo = int(rint((v - hi) * scale));
++    if (hi != 0.0F)
++    {
++        atomic_fetch_add_explicit(&fixed[2 * k], int(hi), memory_order_relaxed);
++    }
++    if (lo != 0)
++    {
++        atomic_fetch_add_explicit(&fixed[2 * k + 1], lo, memory_order_relaxed);
++    }
++}
++static inline void addFixed(threadgroup atomic_int* fixed, int k, float v, float scale)
++{
++    const float hi = trunc(v);
++    const int   lo = int(rint((v - hi) * scale));
++    if (hi != 0.0F)
++    {
++        atomic_fetch_add_explicit(&fixed[2 * k], int(hi), memory_order_relaxed);
++    }
++    if (lo != 0)
++    {
++        atomic_fetch_add_explicit(&fixed[2 * k + 1], lo, memory_order_relaxed);
++    }
++}
++
+ /* Shift forces for the virial, summed in threadgroup memory. Metal has no
+  * float atomics in threadgroup memory, so adds use compare-and-swap. */
+ static inline void atomicAddLocal(threadgroup atomic_uint* address, float value)
+@@ -107,10 +154,19 @@ static inline void atomicAddLocal(threadgroup atomic_uint* address, float value)
+ 
+ struct ShiftForces
+ {
+-    threadgroup atomic_uint* s; // c_numShiftVectors * 3 floats
++    threadgroup atomic_uint* s;     // c_numShiftVectors * 3 floats
++    threadgroup atomic_int*  fixed; // c_reproducible: c_numShiftVectors * 3 fixed-point pairs
+ 
+     void add(int index, float3 f) const
+     {
++        if (c_reproducible)
++        {
++            for (int d = 0; d < 3; d++)
++            {
++                addFixed(fixed, 3 * index + d, f[d], c_fixedScale);
++            }
++            return;
++        }
+         atomicAddLocal(&s[3 * index], f.x);
+         atomicAddLocal(&s[3 * index + 1], f.y);
+         atomicAddLocal(&s[3 * index + 2], f.z);
+@@ -121,6 +177,16 @@ struct ShiftForces
+  * start at different components to spread the atomics over memory. */
+ static inline void addForce(device float* gm_f, float3 f, int index, int localId)
+ {
++    if (c_reproducible)
++    {
++        // gm_f is the fixed-point force buffer
++        device atomic_int* fixed = reinterpret_cast<device atomic_int*>(gm_f);
++        for (int d = 0; d < 3; d++)
++        {
++            addFixed(fixed, 3 * index + d, f[d], c_fixedScale);
++        }
++        return;
++    }
+     device atomic_float* p = reinterpret_cast<device atomic_float*>(gm_f + 3 * index);
+     const int            o = localId % 3;
+     for (int d = 0; d < 3; d++)
+@@ -661,15 +727,34 @@ kernel void bondedKernel(constant BondedParams& kp [[buffer(0)]],
+                          device float*          gm_fShift [[buffer(13)]],
+                          uint                   threadIndex [[thread_position_in_grid]],
+                          uint                   localId [[thread_position_in_threadgroup]],
++                         uint                   numThreads [[threads_per_threadgroup]],
+                          uint                   simdLane [[thread_index_in_simdgroup]])
+ {
+     threadgroup atomic_uint sm_fShift[3 * c_numShiftVectors];
++    threadgroup atomic_int  sm_fShiftFixed[2 * 3 * c_numShiftVectors]; // c_reproducible only
++    threadgroup atomic_int  sm_vTotFixed[2 * c_maxEnergyTerms];        // c_reproducible only
++
++    if (c_reproducible && c_calcEner)
++    {
++        for (uint k = localId; k < 2 * c_maxEnergyTerms; k += numThreads)
++        {
++            atomic_store_explicit(&sm_vTotFixed[k], 0, memory_order_relaxed);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+ 
+     const int tid = int(threadIndex);
+ 
+     if (c_calcVir)
+     {
+-        if (localId < 3 * c_numShiftVectors)
++        if (c_reproducible)
++        {
++            for (uint k = localId; k < 2 * 3 * c_numShiftVectors; k += numThreads)
++            {
++                atomic_store_explicit(&sm_fShiftFixed[k], 0, memory_order_relaxed);
++            }
++        }
++        else if (localId < 3 * c_numShiftVectors)
+         {
+             atomic_store_explicit(&sm_fShift[localId], as_type<uint>(0.0F), memory_order_relaxed);
+         }
+@@ -700,7 +785,7 @@ kernel void bondedKernel(constant BondedParams& kp [[buffer(0)]],
+             c.iparamsStride = kp.iparamsStride;
+             c.xq            = gm_xq;
+             c.f             = gm_f;
+-            c.fShift        = ShiftForces{ sm_fShift };
++            c.fShift        = ShiftForces{ sm_fShift, sm_fShiftFixed };
+             c.pbc           = kp.pbcAiuc;
+             c.localId       = int(localId);
+ 
+@@ -732,24 +817,66 @@ kernel void bondedKernel(constant BondedParams& kp [[buffer(0)]],
+             const float sumElec = simd_sum(vtotElec);
+             if (simdLane == 0)
+             {
+-                atomic_fetch_add_explicit(
+-                        reinterpret_cast<device atomic_float*>(gm_vTot + kp.vTotCoulomb14Index),
+-                        sumElec,
+-                        memory_order_relaxed);
++                if (c_reproducible)
++                {
++                    addFixed(sm_vTotFixed, kp.vTotCoulomb14Index, sumElec, c_fixedScale);
++                }
++                else
++                {
++                    atomic_fetch_add_explicit(
++                            reinterpret_cast<device atomic_float*>(gm_vTot + kp.vTotCoulomb14Index),
++                            sumElec,
++                            memory_order_relaxed);
++                }
+             }
+         }
+         if (simdLane == 0)
+         {
+-            atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(gm_vTot + kp.vTotIndex[fType]),
+-                                      sum,
+-                                      memory_order_relaxed);
++            if (c_reproducible)
++            {
++                addFixed(sm_vTotFixed, kp.vTotIndex[fType], sum, c_fixedScale);
++            }
++            else
++            {
++                atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(gm_vTot + kp.vTotIndex[fType]),
++                                          sum,
++                                          memory_order_relaxed);
++            }
++        }
++    }
++
++    if (c_reproducible && c_calcEner)
++    {
++        // gm_vTot is the fixed-point energy buffer
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        device atomic_int* fixed = reinterpret_cast<device atomic_int*>(gm_vTot);
++        for (uint k = localId; k < 2 * c_maxEnergyTerms; k += numThreads)
++        {
++            const int v = atomic_load_explicit(&sm_vTotFixed[k], memory_order_relaxed);
++            if (v != 0)
++            {
++                atomic_fetch_add_explicit(&fixed[k], v, memory_order_relaxed);
++            }
+         }
+     }
+ 
+     if (c_calcVir)
+     {
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+-        if (localId < 3 * c_numShiftVectors)
++        if (c_reproducible)
++        {
++            // gm_fShift is the fixed-point shift-force buffer
++            device atomic_int* fixed = reinterpret_cast<device atomic_int*>(gm_fShift);
++            for (uint k = localId; k < 2 * 3 * c_numShiftVectors; k += numThreads)
++            {
++                const int v = atomic_load_explicit(&sm_fShiftFixed[k], memory_order_relaxed);
++                if (v != 0)
++                {
++                    atomic_fetch_add_explicit(&fixed[k], v, memory_order_relaxed);
++                }
++            }
++        }
++        else if (localId < 3 * c_numShiftVectors)
+         {
+             const float v = as_type<float>(atomic_load_explicit(&sm_fShift[localId], memory_order_relaxed));
+             if (v != 0.0F)
+@@ -760,3 +887,39 @@ kernel void bondedKernel(constant BondedParams& kp [[buffer(0)]],
+         }
+     }
+ }
++
++/* c_reproducible: adds the fixed-point forces, shift forces and energies of
++ * bondedKernel to the float outputs, and zeroes them for the next step. One
++ * thread per element of the largest of the three. */
++kernel void bondedFixedToFloat(device int2*  gm_fFixed [[buffer(0)]],
++                               device float* gm_f [[buffer(1)]],
++                               device int2*  gm_fShiftFixed [[buffer(2)]],
++                               device float* gm_fShift [[buffer(3)]],
++                               device int2*  gm_vTotFixed [[buffer(4)]],
++                               device float* gm_vTot [[buffer(5)]],
++                               constant int3& counts [[buffer(6)]], // force components, shift-force components, energies
++                               uint          k [[thread_position_in_grid]])
++{
++    const int i = int(k);
++    if (i < counts.x)
++    {
++        const int2 v = gm_fFixed[i];
++        if (v.x != 0 || v.y != 0)
++        {
++            gm_f[i] += float(v.x) + float(v.y) * (1.0F / c_fixedScale);
++            gm_fFixed[i] = int2(0);
++        }
++    }
++    if (i < counts.y)
++    {
++        const int2 v = gm_fShiftFixed[i];
++        gm_fShift[i] += float(v.x) + float(v.y) * (1.0F / c_fixedScale);
++        gm_fShiftFixed[i] = int2(0);
++    }
++    if (i < counts.z)
++    {
++        const int2 v = gm_vTotFixed[i];
++        gm_vTot[i] += float(v.x) + float(v.y) * (1.0F / c_fixedScale);
++        gm_vTotFixed[i] = int2(0);
++    }
++}
+diff --git a/src/gromacs/mdlib/update_gpu_internal_metal.cpp b/src/gromacs/mdlib/update_gpu_internal_metal.cpp
+index ab73ced..f898e01 100644
+--- a/src/gromacs/mdlib/update_gpu_internal_metal.cpp
++++ b/src/gromacs/mdlib/update_gpu_internal_metal.cpp
+@@ -49,6 +49,40 @@ constexpr int c_elementwiseThreads = 128;
+ //! Threads per threadgroup of SETTLE (c_settleThreads in the kernel source)
+ constexpr int c_settleThreads = 256;
+ 
++//! Threads of the reduceVirialSlots threadgroup (c_reduceVirialThreads in the kernel source)
++constexpr int c_reduceVirialThreads = 256;
++
++/*! \brief Reproducible mode: per-threadgroup virial slots of LINCS and SETTLE.
++ *
++ * LINCS and SETTLE run one after the other in the update stream, and each sums
++ * its slots before the next writes them. */
++thread_local metal::ScratchBuffer t_virialSlots;
++
++//! The virial buffer a kernel with \p numGroups threadgroups writes to.
++void* virialTarget(const DeviceBuffer<float>& d_virialScaled, bool computeVirial, int numGroups)
++{
++    if (computeVirial && metal::reproducible())
++    {
++        return t_virialSlots.get(6 * sizeof(float) * size_t(numGroups));
++    }
++    return d_virialScaled.handle();
++}
++
++//! Reproducible mode: adds the virial slots to \p d_virialScaled in a fixed order.
++void reduceVirialSlots(const DeviceBuffer<float>& d_virialScaled, int numGroups, const DeviceStream& deviceStream)
++{
++    void* kernel = updateKernels().pipeline("reduceVirialSlots", {}, c_reduceVirialThreads);
++    metal::KernelArg slots;
++    slots.buffer = t_virialSlots.get(6 * sizeof(float) * size_t(numGroups));
++    metal::KernelArg virial;
++    virial.buffer = d_virialScaled.handle();
++    metal::KernelArg count;
++    count.bytes                   = &numGroups;
++    count.size                    = sizeof(numGroups);
++    const metal::KernelArg args[] = { slots, virial, count };
++    metal::dispatch(deviceStream.stream(), kernel, args, 3, 1, c_reduceVirialThreads, nullptr);
++}
++
+ KernelLaunchConfig configFor1D(int numItems, int threadsPerGroup)
+ {
+     KernelLaunchConfig config;
+@@ -209,7 +243,7 @@ void launchLincsGpuKernel(LincsGpuKernelParameters*   kernelParams,
+                "LINCS needs whole threadgroups of constraints");
+     void* kernel = updateKernels().pipeline(
+             "lincsKernel",
+-            { { 4, true, int(updateVelocities) }, { 5, true, int(computeVirial) } },
++            { { 4, true, int(updateVelocities) }, { 5, true, int(computeVirial) }, { 6, true, int(metal::reproducible()) } },
+             c_threadsPerBlock);
+ 
+     LincsParams params;
+@@ -220,7 +254,7 @@ void launchLincsGpuKernel(LincsGpuKernelParameters*   kernelParams,
+     params.invdt                 = invdt;
+ 
+     const KernelLaunchConfig config = configFor1D(kernelParams->numConstraintsThreads, c_threadsPerBlock);
+-    const auto               args   = prepareGpuKernelArguments(kernel,
++    auto                     args   = prepareGpuKernelArguments(kernel,
+                                                     config,
+                                                     &params,
+                                                     &d_x,
+@@ -234,7 +268,13 @@ void launchLincsGpuKernel(LincsGpuKernelParameters*   kernelParams,
+                                                     &kernelParams->d_matrixA,
+                                                     &kernelParams->d_inverseMasses,
+                                                     &kernelParams->d_virialScaled);
++    const int numGroups = static_cast<int>(config.gridSize[0]);
++    args.back().buffer  = virialTarget(kernelParams->d_virialScaled, computeVirial, numGroups);
+     launchGpuKernel(kernel, config, deviceStream, nullptr, "lincs_kernel<updateVelocities, computeVirial>", args);
++    if (computeVirial && metal::reproducible())
++    {
++        reduceVirialSlots(kernelParams->d_virialScaled, numGroups, deviceStream);
++    }
+ }
+ 
+ void launchSettleGpuKernel(const int                          numSettles,
+@@ -255,7 +295,9 @@ void launchSettleGpuKernel(const int                          numSettles,
+         return;
+     }
+     void* kernel = updateKernels().pipeline(
+-            "settleKernel", { { 4, true, int(updateVelocities) }, { 5, true, int(computeVirial) } }, c_settleThreads);
++            "settleKernel",
++            { { 4, true, int(updateVelocities) }, { 5, true, int(computeVirial) }, { 6, true, int(metal::reproducible()) } },
++            c_settleThreads);
+ 
+     SettleParams params;
+     params.pbcAiuc    = pbcAiuc;
+@@ -270,9 +312,15 @@ void launchSettleGpuKernel(const int                          numSettles,
+     params.irc2       = settleParameters.irc2;
+ 
+     const KernelLaunchConfig config = configFor1D(numSettles, c_settleThreads);
+-    const auto               args   = prepareGpuKernelArguments(
++    auto                     args   = prepareGpuKernelArguments(
+             kernel, config, &params, &d_atomIds, &d_x, &d_xp, &d_v, &d_virialScaled);
++    const int numGroups = static_cast<int>(config.gridSize[0]);
++    args.back().buffer  = virialTarget(d_virialScaled, computeVirial, numGroups);
+     launchGpuKernel(kernel, config, deviceStream, nullptr, "settle_kernel<updateVelocities, computeVirial>", args);
++    if (computeVirial && metal::reproducible())
++    {
++        reduceVirialSlots(d_virialScaled, numGroups, deviceStream);
++    }
+ }
+ 
+ } // namespace gmx
+diff --git a/src/gromacs/mdlib/update_metal_kernels.metal b/src/gromacs/mdlib/update_metal_kernels.metal
+index 70297f6..384686c 100644
+--- a/src/gromacs/mdlib/update_metal_kernels.metal
++++ b/src/gromacs/mdlib/update_metal_kernels.metal
+@@ -13,11 +13,19 @@
+  *  *_internal_metal.cpp, whose parameter structs must match the ones here.
+  *  Each kernel takes its parameters as inline bytes at [[buffer(0)]].
+  *
++ *  With c_reproducible (mdrun -reprod), results do not depend on the order in
++ *  which threads run: LINCS and SETTLE write each threadgroup's virial to its
++ *  own slot, summed in a fixed order by reduceVirialSlots, and LINCS adds the
++ *  corrections of the constraints of each atom in a fixed order instead of with
++ *  atomics (see addCorrectionsInOrder). The other kernels have no atomics.
++ *
+  *  \ingroup module_mdlib
+  */
+ #include <metal_stdlib>
+ using namespace metal;
+ 
++constant bool c_reproducible [[function_constant(6)]]; // order-independent sums, see above
++
+ // Atomic add to one float of a device buffer.
+ static inline void atomicAddFloat(device float* address, float value)
+ {
+@@ -77,14 +85,17 @@ static inline float3 pbcDxAiuc(const PbcAiuc pbc, float3 r1, float3 r2)
+ }
+ 
+ /* Sums the six virial components over the threadgroup and adds them to
+- * gm_virialScaled (one atomic add per component per threadgroup). */
++ * gm_virialScaled (one atomic add per component per threadgroup). With
++ * c_reproducible, gm_virialScaled is instead one slot of six per threadgroup,
++ * which reduceVirialSlots sums. */
+ static inline void reduceVirial(thread float (&virial)[6],
+                                 threadgroup float (*sm_virial)[32],
+                                 device float* gm_virialScaled,
+                                 uint          tid,
+                                 uint          simdLane,
+                                 uint          simdGroup,
+-                                uint          numSimdGroups)
++                                uint          numSimdGroups,
++                                uint          group)
+ {
+     for (int d = 0; d < 6; d++)
+     {
+@@ -102,7 +113,102 @@ static inline void reduceVirial(thread float (&virial)[6],
+         {
+             sum += sm_virial[tid][g];
+         }
+-        atomicAddFloat(gm_virialScaled + tid, sum);
++        if (c_reproducible)
++        {
++            gm_virialScaled[6 * group + tid] = sum;
++        }
++        else
++        {
++            atomicAddFloat(gm_virialScaled + tid, sum);
++        }
++    }
++}
++
++constant constexpr int c_reduceVirialThreads = 256;
++
++/* c_reproducible: adds the per-threadgroup virial slots of LINCS or SETTLE to
++ * gm_virialScaled in a fixed order. One threadgroup of c_reduceVirialThreads. */
++kernel void reduceVirialSlots(const device float* gm_slots [[buffer(0)]],
++                              device float*       gm_virialScaled [[buffer(1)]],
++                              constant int&       numSlots [[buffer(2)]],
++                              uint                t [[thread_index_in_threadgroup]])
++{
++    threadgroup float partial[c_reduceVirialThreads];
++    for (int d = 0; d < 6; d++)
++    {
++        float sum = 0.0F;
++        for (int slot = int(t); slot < numSlots; slot += c_reduceVirialThreads)
++        {
++            sum += gm_slots[6 * slot + d];
++        }
++        partial[t] = sum;
++        for (int stride = c_reduceVirialThreads / 2; stride > 0; stride /= 2)
++        {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (int(t) < stride)
++            {
++                partial[t] += partial[t + stride];
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (t == 0)
++        {
++            gm_virialScaled[d] += partial[0];
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++}
++
++/* c_reproducible: applies LINCS corrections without atomics. Each constraint
++ * has put the corrections to its atoms i and j in sm_corrI and sm_corrJ (zero
++ * for dummies). The constraints sharing an atom are coupled, so they are in the
++ * same threadgroup and in each other's coupling lists. The constraint with the
++ * lowest index among those of an atom sums the corrections to that atom, its
++ * own first, then in the order of its coupling list, and adds the sum. */
++static inline void addCorrectionsInOrder(device float*           gm_buf,
++                                         threadgroup const float3* sm_corrI,
++                                         threadgroup const float3* sm_corrJ,
++                                         const device int2*      gm_constraints,
++                                         const device int*       gm_coupledConstraintsIndices,
++                                         int                     coupledConstraintsCount,
++                                         int                     numConstraintsThreads,
++                                         int                     c,
++                                         int                     tid,
++                                         int                     i,
++                                         int                     j)
++{
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (i == -1)
++    {
++        return;
++    }
++    const int blockStart = c - tid;
++    float3    sumI       = sm_corrI[tid];
++    float3    sumJ       = sm_corrJ[tid];
++    bool      ownsI      = true;
++    bool      ownsJ      = true;
++    for (int n = 0; n < coupledConstraintsCount; n++)
++    {
++        const int  c1    = gm_coupledConstraintsIndices[n * numConstraintsThreads + c];
++        const int2 pair1 = gm_constraints[blockStart + c1];
++        if (pair1.x == i || pair1.y == i)
++        {
++            ownsI = ownsI && (tid < c1);
++            sumI += (pair1.x == i) ? sm_corrI[c1] : sm_corrJ[c1];
++        }
++        if (pair1.x == j || pair1.y == j)
++        {
++            ownsJ = ownsJ && (tid < c1);
++            sumJ += (pair1.x == j) ? sm_corrI[c1] : sm_corrJ[c1];
++        }
++    }
++    if (ownsI)
++    {
++        storeFloat3(gm_buf, i, loadFloat3(gm_buf, i) + sumI);
++    }
++    if (ownsJ)
++    {
++        storeFloat3(gm_buf, j, loadFloat3(gm_buf, j) + sumJ);
+     }
+ }
+ 
+@@ -267,6 +373,7 @@ kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
+                         const device float*   gm_inverseMasses [[buffer(10)]],
+                         device float*         gm_virialScaled [[buffer(11)]],
+                         uint                  threadIndex [[thread_position_in_grid]],
++                        uint                  group [[threadgroup_position_in_grid]],
+                         uint                  tid [[thread_position_in_threadgroup]],
+                         uint                  simdLane [[thread_index_in_simdgroup]],
+                         uint                  simdGroup [[simdgroup_index_in_threadgroup]])
+@@ -274,6 +381,8 @@ kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
+     threadgroup float3 sm_r[c_lincsThreads];
+     threadgroup float  sm_rhs[2 * c_lincsThreads];
+     threadgroup float  sm_virial[6][32];
++    threadgroup float3 sm_corrI[c_lincsThreads]; // c_reproducible only
++    threadgroup float3 sm_corrJ[c_lincsThreads];
+ 
+     const PbcAiuc pbc                   = p.pbcAiuc;
+     const int     numConstraintsThreads = p.numConstraintsThreads;
+@@ -347,7 +456,15 @@ kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
+ 
+     float lagrangeScaled = sqrtReducedMass * sol;
+ 
+-    if (!isDummyThread)
++    if (c_reproducible)
++    {
++        const float3 tmp = rc * lagrangeScaled;
++        sm_corrI[tid]    = -tmp * inverseMassi;
++        sm_corrJ[tid]    = tmp * inverseMassj;
++        addCorrectionsInOrder(gm_xp, sm_corrI, sm_corrJ, gm_constraints, gm_coupledConstraintsIndices,
++                              coupledConstraintsCount, numConstraintsThreads, c, int(tid), i, j);
++    }
++    else if (!isDummyThread)
+     {
+         const float3 tmp = rc * lagrangeScaled;
+         atomicAddFloat3(gm_xp, i, -tmp * inverseMassi);
+@@ -400,7 +517,16 @@ kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
+         const float sqrtmuSol = sqrtReducedMass * solIter;
+         lagrangeScaled += sqrtmuSol;
+ 
+-        if (!isDummyThread)
++        if (c_reproducible)
++        {
++            const float3 tmp = rc * sqrtmuSol;
++            threadgroup_barrier(mem_flags::mem_threadgroup); // the previous pass has read sm_corr
++            sm_corrI[tid] = -tmp * inverseMassi;
++            sm_corrJ[tid] = tmp * inverseMassj;
++            addCorrectionsInOrder(gm_xp, sm_corrI, sm_corrJ, gm_constraints, gm_coupledConstraintsIndices,
++                                  coupledConstraintsCount, numConstraintsThreads, c, int(tid), i, j);
++        }
++        else if (!isDummyThread)
+         {
+             const float3 tmp = rc * sqrtmuSol;
+             atomicAddFloat3(gm_xp, i, -tmp * inverseMassi);
+@@ -408,7 +534,16 @@ kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
+         }
+     }
+ 
+-    if (c_updateVelocities && !isDummyThread)
++    if (c_updateVelocities && c_reproducible)
++    {
++        const float3 tmp = rc * p.invdt * lagrangeScaled;
++        threadgroup_barrier(mem_flags::mem_threadgroup); // the previous pass has read sm_corr
++        sm_corrI[tid] = -tmp * inverseMassi;
++        sm_corrJ[tid] = tmp * inverseMassj;
++        addCorrectionsInOrder(gm_v, sm_corrI, sm_corrJ, gm_constraints, gm_coupledConstraintsIndices,
++                              coupledConstraintsCount, numConstraintsThreads, c, int(tid), i, j);
++    }
++    else if (c_updateVelocities && !isDummyThread)
+     {
+         const float3 tmp = rc * p.invdt * lagrangeScaled;
+         atomicAddFloat3(gm_v, i, -tmp * inverseMassi);
+@@ -421,7 +556,7 @@ kernel void lincsKernel(constant LincsParams& p [[buffer(0)]],
+         const float mult      = targetLength * lagrangeScaled;
+         float       virial[6] = { mult * rc.x * rc.x, mult * rc.x * rc.y, mult * rc.x * rc.z,
+                             mult * rc.y * rc.y, mult * rc.y * rc.z, mult * rc.z * rc.z };
+-        reduceVirial(virial, sm_virial, gm_virialScaled, tid, simdLane, simdGroup, c_lincsThreads / 32);
++        reduceVirial(virial, sm_virial, gm_virialScaled, tid, simdLane, simdGroup, c_lincsThreads / 32, group);
+     }
+ }
+ 
+@@ -452,6 +587,7 @@ kernel void settleKernel(constant SettleParams& p [[buffer(0)]],
+                          device float*          gm_v [[buffer(4)]],
+                          device float*          gm_virialScaled [[buffer(5)]],
+                          uint                   threadIndex [[thread_position_in_grid]],
++                         uint                   group [[threadgroup_position_in_grid]],
+                          uint                   tid [[thread_position_in_threadgroup]],
+                          uint                   simdLane [[thread_index_in_simdgroup]],
+                          uint                   simdGroup [[simdgroup_index_in_threadgroup]])
+@@ -636,6 +772,6 @@ kernel void settleKernel(constant SettleParams& p [[buffer(0)]],
+ 
+     if (c_computeVirial)
+     {
+-        reduceVirial(virial, sm_virial, gm_virialScaled, tid, simdLane, simdGroup, c_settleThreads / 32);
++        reduceVirial(virial, sm_virial, gm_virialScaled, tid, simdLane, simdGroup, c_settleThreads / 32, group);
+     }
+ }
+diff --git a/src/gromacs/mdrun/runner.cpp b/src/gromacs/mdrun/runner.cpp
+index bae6398..fdfc40b 100644
+--- a/src/gromacs/mdrun/runner.cpp
++++ b/src/gromacs/mdrun/runner.cpp
+@@ -153,6 +153,9 @@
+ #include "gromacs/mdtypes/state_propagator_data_gpu.h"
+ #include "gromacs/modularsimulator/modularsimulator.h"
+ #include "gromacs/nbnxm/gpu_data_mgmt.h"
++#if GMX_GPU_METAL
++#    include "gromacs/gpu_utils/metal_runtime.h"
++#endif
+ #include "gromacs/nbnxm/nbnxm.h"
+ #include "gromacs/nbnxm/nbnxm_enums.h"
+ #include "gromacs/nbnxm/pairlist_tuning.h"
+@@ -866,21 +869,17 @@ int Mdrunner::mdrunner()
+ #if GMX_GPU_METAL
+     if (mdrunOptions.reproducible)
+     {
+-        // Of the Metal GPU tasks, only the non-bonded (without free-energy perturbation)
+-        // and PME kernels can sum in an order-independent way; the others stay on the CPU.
+-        if (bondedTarget == TaskTarget::Gpu || updateTarget == TaskTarget::Gpu
+-            || nonbondedFeTarget == TaskTarget::Gpu)
++        // All Metal GPU tasks but the free-energy non-bonded kernels can sum in an
++        // order-independent way; those stay on the CPU.
++        if (nonbondedFeTarget == TaskTarget::Gpu)
+         {
+             gmx_fatal(FARGS,
+-                      "With -reprod, only non-bonded and PME interactions can run on a Metal "
+-                      "GPU. Do not set -bonded, -update or -nbfe to gpu.");
++                      "With -reprod, free-energy perturbed non-bonded interactions cannot run "
++                      "on a Metal GPU. Do not set -nbfe to gpu.");
+         }
+-        bondedTarget      = TaskTarget::Cpu;
+-        updateTarget      = TaskTarget::Cpu;
+         nonbondedFeTarget = TaskTarget::Cpu;
+     }
+-    setMetalNonbondedReproducible(mdrunOptions.reproducible);
+-    setPmeGpuMetalReproducible(mdrunOptions.reproducible);
++    gmx::metal::setReproducible(mdrunOptions.reproducible);
+ #endif
+ 
+     FILE* fplog = nullptr;
+diff --git a/src/gromacs/nbnxm/gpu_data_mgmt.h b/src/gromacs/nbnxm/gpu_data_mgmt.h
+index 6dffd6b..fa33de4 100644
+--- a/src/gromacs/nbnxm/gpu_data_mgmt.h
++++ b/src/gromacs/nbnxm/gpu_data_mgmt.h
+@@ -83,11 +83,6 @@ void copy_gpu_fepparams(
+         int gmx_unused       nLambda,
+         const EnumerationArray<FreeEnergyPerturbationCouplingType, std::vector<double>> gmx_unused& all_lambda) GPU_FUNC_TERM;
+ 
+-#if GMX_GPU_METAL
+-/*! \brief Makes the Metal non-bonded kernels sum forces, energies and shift
+- * forces in an order-independent way, for mdrun -reprod. Call before gpu_init(). */
+-void setMetalNonbondedReproducible(bool reproducible);
+-#endif
+ 
+ /** Initializes the data structures related to GPU nonbonded calculations. */
+ GPU_FUNC_QUALIFIER
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+index b8d1a73..67fad96 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+@@ -48,8 +48,6 @@ namespace
+ constexpr int c_threadsPerBlock = 64; // 8x8: one i-cluster x one j-cluster
+ constexpr int c_reproducibleThreads = 256; // must match c_reduceThreads in the kernels
+ 
+-//! Set by mdrun -reprod, read by gpu_init
+-bool s_reproducible = false;
+ 
+ //! Kernel electrostatics flavour (0 = cut-off, 1 = RF, 2 = analytical Ewald).
+ int elecFlavour(ElecType e)
+@@ -537,14 +535,9 @@ void gpu_launch_free_energy_kernel(NbnxmGpu*                 nb,
+     }
+ }
+ 
+-void setMetalNonbondedReproducible(bool reproducible)
+-{
+-    s_reproducible = reproducible;
+-}
+-
+ void gpu_init_platform_specific(NbnxmGpu* nb)
+ {
+-    nb->reproducible = s_reproducible;
++    nb->reproducible = metal::reproducible();
+     nb->library = metal::compileLibrary(c_nbnxmMetalKernelSource);
+     // Build the prune pipelines up front so their compile time does not land in a timed step.
+     getPipeline(nb, true, 0, 0, false, false, false, true);
