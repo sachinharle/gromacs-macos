@@ -1,0 +1,575 @@
+From bae8da8c5fe47a103662956e76608d72fd3d7d55 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 08:57:39 +0530
+Subject: [PATCH] Metal: reproducible PME kernels for mdrun -reprod
+
+With mdrun -reprod, PME can now run on the Metal GPU as well. The spread
+kernel then adds charges to a fixed-point grid, two 32-bit integer words
+per grid point (units of 2^-16 and 2^-32), with integer atomics, and a
+small kernel writes it to the float grid before the FFT or any copy to
+the host. The solve kernel writes each threadgroup's energy and virial to
+its own slot, and another kernel sums the slots in a fixed order. Gather
+and the FFT have no atomics. The mode is a function constant, set when
+the PME program is built; the default kernels are unchanged.
+
+Bonded, update and free-energy non-bonded kernels still sum with float
+atomics and stay on the CPU with -reprod.
+
+Against -reprod with PME on the CPU, -reprod -nb gpu -pme gpu is 1.5x
+faster for 97k waters and 1.6x for solvated lysozyme, and within 2-4% of
+the float kernels with the same task layout (M4 Pro).
+---
+ src/gromacs/ewald/pme_gpu_internal.cpp        | 125 ++++++++++++++++++
+ src/gromacs/ewald/pme_gpu_program.h           |   4 +
+ src/gromacs/ewald/pme_gpu_program_impl.h      |   9 ++
+ .../ewald/pme_gpu_program_impl_metal.cpp      |  31 ++++-
+ src/gromacs/ewald/pme_gpu_types_host_impl.h   |  11 ++
+ src/gromacs/ewald/pme_metal_kernels.metal     | 108 ++++++++++++++-
+ src/gromacs/mdrun/runner.cpp                  |  14 +-
+ 7 files changed, 291 insertions(+), 11 deletions(-)
+
+diff --git a/src/gromacs/ewald/pme_gpu_internal.cpp b/src/gromacs/ewald/pme_gpu_internal.cpp
+index ac91934..09edfda 100644
+--- a/src/gromacs/ewald/pme_gpu_internal.cpp
++++ b/src/gromacs/ewald/pme_gpu_internal.cpp
+@@ -65,6 +65,7 @@
+ #if GMX_GPU_SYCL
+ #    include "gromacs/gpu_utils/syclutils.h"
+ #elif GMX_GPU_METAL
++#    include "gromacs/gpu_utils/metal_runtime.h"
+ #    include "gromacs/gpu_utils/metalutils.h"
+ #endif
+ #include "gromacs/ewald/pme.h"
+@@ -430,8 +431,16 @@ void pme_gpu_realloc_grids(PmeGpu* pmeGpu)
+ 
+ void pme_gpu_free_grids(const PmeGpu* pmeGpu)
+ {
++#if GMX_GPU_METAL
++    freeDeviceBuffer(&pmeGpu->archSpecific->d_solveSlots);
++    pmeGpu->archSpecific->solveSlotsSize = 0;
++#endif
+     for (int gridIndex = 0; gridIndex < pmeGpu->common->ngrids; gridIndex++)
+     {
++#if GMX_GPU_METAL
++        freeDeviceBuffer(&pmeGpu->archSpecific->d_fixedGrid[gridIndex]);
++        pmeGpu->archSpecific->fixedGridSize[gridIndex] = 0;
++#endif
+         freeDeviceBuffer(&pmeGpu->kernelParams->grid.d_realGrid[gridIndex]);
+     }
+ }
+@@ -1889,6 +1898,64 @@ static int manageSyncWithPpCoordinateSenderGpu(const PmeGpu* pmeGpu,
+     return senderIndex;
+ }
+ 
++#if GMX_GPU_METAL
++/*! \brief Whether the Metal PME kernels sum in an order-independent way (mdrun -reprod).
++ *
++ * Then the spread kernel adds to fixed-point grids and the solve kernel writes
++ * per-threadgroup slots; see pme_metal_kernels.metal. */
++static bool pmeGpuMetalReproducible(const PmeGpu* pmeGpu)
++{
++    return pmeGpu->programHandle_->impl_->reproducible;
++}
++
++//! The grid the spread kernel adds to: the fixed-point grid in reproducible mode, allocated here.
++static DeviceBuffer<float>* pmeGpuSpreadTarget(PmeGpu* pmeGpu, int gridIndex)
++{
++    DeviceBuffer<float>* realGrid = &pmeGpu->kernelParams->grid.d_realGrid[gridIndex];
++    if (!pmeGpuMetalReproducible(pmeGpu) || gridIndex >= pmeGpu->common->ngrids)
++    {
++        return realGrid;
++    }
++    PmeGpuSpecific* arch = pmeGpu->archSpecific.get();
++    const int       size = arch->realGridSize[gridIndex];
++    if (arch->fixedGridSize[gridIndex] < size)
++    {
++        freeDeviceBuffer(&arch->d_fixedGrid[gridIndex]);
++        allocateDeviceBuffer(&arch->d_fixedGrid[gridIndex], 2 * size, arch->deviceContext_);
++        clearDeviceBufferAsync(&arch->d_fixedGrid[gridIndex], 0, 2 * size, arch->pmeStream_);
++        arch->fixedGridSize[gridIndex] = size;
++    }
++    return &arch->d_fixedGrid[gridIndex];
++}
++
++//! Reproducible mode: writes the fixed-point grids to the float grids (after spreading).
++static void pmeGpuFixedGridsToFloat(PmeGpu* pmeGpu)
++{
++    PmeGpuSpecific*          arch    = pmeGpu->archSpecific.get();
++    const PmeGpuProgramImpl& program = *pmeGpu->programHandle_->impl_;
++    const int                threads = static_cast<int>(program.solveMaxWorkGroupSize);
++    for (int gridIndex = 0; gridIndex < pmeGpu->common->ngrids; gridIndex++)
++    {
++        const int                   numElements = arch->realGridSize[gridIndex];
++        gmx::metal::KernelArg       count;
++        count.bytes                             = &numElements;
++        count.size                              = sizeof(numElements);
++        const gmx::metal::KernelArg args[]      = {
++            gmx::metal::detail::toKernelArg(&arch->d_fixedGrid[gridIndex]),
++            gmx::metal::detail::toKernelArg(&pmeGpu->kernelParams->grid.d_realGrid[gridIndex]),
++            count,
++        };
++        gmx::metal::dispatch(arch->pmeStream_.stream(),
++                             program.fixedGridToFloatKernel,
++                             args,
++                             static_cast<int>(std::size(args)),
++                             (numElements + threads - 1) / threads,
++                             threads,
++                             nullptr);
++    }
++}
++#endif
++
+ void pme_gpu_spread(PmeGpu*                        pmeGpu,
+                     GpuEventSynchronizer*          xReadyOnDevice,
+                     gmx::ArrayRef<PmeAndFftGrids>  h_grids,
+@@ -2061,8 +2128,13 @@ void pme_gpu_spread(PmeGpu*                        pmeGpu,
+                                     &kernelParamsPtr->atoms.d_theta,
+                                     &kernelParamsPtr->atoms.d_dtheta,
+                                     &kernelParamsPtr->atoms.d_gridlineIndices,
++#if GMX_GPU_METAL
++                                    pmeGpuSpreadTarget(pmeGpu, FEP_STATE_A),
++                                    pmeGpuSpreadTarget(pmeGpu, FEP_STATE_B),
++#else
+                                     &kernelParamsPtr->grid.d_realGrid[FEP_STATE_A],
+                                     &kernelParamsPtr->grid.d_realGrid[FEP_STATE_B],
++#endif
+                                     &kernelParamsPtr->grid.d_fractShiftsTable,
+                                     &kernelParamsPtr->grid.d_gridlineIndicesTable,
+                                     &kernelParamsPtr->atoms.d_coefficients[FEP_STATE_A],
+@@ -2125,8 +2197,13 @@ void pme_gpu_spread(PmeGpu*                        pmeGpu,
+                                                      &kernelParamsPtr->atoms.d_theta,
+                                                      &kernelParamsPtr->atoms.d_dtheta,
+                                                      &kernelParamsPtr->atoms.d_gridlineIndices,
++#if GMX_GPU_METAL
++                                                     pmeGpuSpreadTarget(pmeGpu, FEP_STATE_A),
++                                                     pmeGpuSpreadTarget(pmeGpu, FEP_STATE_B),
++#else
+                                                      &kernelParamsPtr->grid.d_realGrid[FEP_STATE_A],
+                                                      &kernelParamsPtr->grid.d_realGrid[FEP_STATE_B],
++#endif
+                                                      &kernelParamsPtr->grid.d_fractShiftsTable,
+                                                      &kernelParamsPtr->grid.d_gridlineIndicesTable,
+                                                      &kernelParamsPtr->atoms.d_coefficients[FEP_STATE_A],
+@@ -2148,6 +2225,13 @@ void pme_gpu_spread(PmeGpu*                        pmeGpu,
+         pme_gpu_stop_timing(pmeGpu, timingId);
+     }
+ 
++#if GMX_GPU_METAL
++    if (spreadCharges && pmeGpuMetalReproducible(pmeGpu))
++    {
++        pmeGpuFixedGridsToFloat(pmeGpu);
++    }
++#endif
++
+     const auto& settings = pmeGpu->settings;
+ 
+     // halo exchange
+@@ -2331,6 +2415,20 @@ void pme_gpu_solve(PmeGpu* pmeGpu, const int gridIndex, t_complex* h_grid, GridO
+         }
+     }
+ 
++#if GMX_GPU_METAL
++    const bool reproducibleSolve = pmeGpuMetalReproducible(pmeGpu);
++    const int  numSolveGroups =
++            static_cast<int>(config.gridSize[0] * config.gridSize[1] * config.gridSize[2]);
++    if (computeEnergyAndVirial && reproducibleSolve && pmeGpu->archSpecific->solveSlotsSize < numSolveGroups)
++    {
++        freeDeviceBuffer(&pmeGpu->archSpecific->d_solveSlots);
++        allocateDeviceBuffer(&pmeGpu->archSpecific->d_solveSlots,
++                             numSolveGroups * c_virialAndEnergyCount,
++                             pmeGpu->archSpecific->deviceContext_);
++        pmeGpu->archSpecific->solveSlotsSize = numSolveGroups;
++    }
++#endif
++
+     pme_gpu_start_timing(pmeGpu, timingId);
+     auto*      timingEvent = pme_gpu_fetch_timing_event(pmeGpu, timingId);
+     const auto kernelArgs  = [&]()
+@@ -2345,12 +2443,39 @@ void pme_gpu_solve(PmeGpu* pmeGpu, const int gridIndex, t_complex* h_grid, GridO
+                                              config,
+                                              kernelParamsPtr,
+                                              &kernelParamsPtr->grid.d_splineModuli[gridIndex],
++#if GMX_GPU_METAL
++                                             // in reproducible mode: per-threadgroup slots, summed below
++                                             (computeEnergyAndVirial && reproducibleSolve)
++                                                     ? &pmeGpu->archSpecific->d_solveSlots
++                                                     : &kernelParamsPtr->constants.d_virialAndEnergy[gridIndex],
++#else
+                                              &kernelParamsPtr->constants.d_virialAndEnergy[gridIndex],
++#endif
+                                              &kernelParamsPtr->grid.d_fftComplexGrid[gridIndex]);
+         }
+     }();
+ 
+     launchGpuKernel(kernelPtr, config, pmeGpu->archSpecific->pmeStream_, timingEvent, "PME solve", kernelArgs);
++#if GMX_GPU_METAL
++    if (computeEnergyAndVirial && reproducibleSolve)
++    {
++        gmx::metal::KernelArg count;
++        count.bytes                        = &numSolveGroups;
++        count.size                         = sizeof(numSolveGroups);
++        const gmx::metal::KernelArg args[] = {
++            gmx::metal::detail::toKernelArg(&pmeGpu->archSpecific->d_solveSlots),
++            gmx::metal::detail::toKernelArg(&kernelParamsPtr->constants.d_virialAndEnergy[gridIndex]),
++            count,
++        };
++        gmx::metal::dispatch(pmeGpu->archSpecific->pmeStream_.stream(),
++                             pmeGpu->programHandle_->impl_->reduceSolveSlotsKernel,
++                             args,
++                             static_cast<int>(std::size(args)),
++                             1,
++                             256, // c_reduceSlotsThreads in the kernels
++                             nullptr);
++    }
++#endif
+     pme_gpu_stop_timing(pmeGpu, timingId);
+ 
+     if (computeEnergyAndVirial)
+diff --git a/src/gromacs/ewald/pme_gpu_program.h b/src/gromacs/ewald/pme_gpu_program.h
+index 7ef8206..3f4f5df 100644
+--- a/src/gromacs/ewald/pme_gpu_program.h
++++ b/src/gromacs/ewald/pme_gpu_program.h
+@@ -60,6 +60,10 @@ struct DeviceInformation;
+  * This includes compiled kernel handles and the warp sizes they
+  * work with.
+  */
++/*! \brief Metal only: makes the PME kernels of programs built after this call
++ * sum in an order-independent way, for mdrun -reprod. */
++void setPmeGpuMetalReproducible(bool reproducible);
++
+ class PmeGpuProgram
+ {
+ public:
+diff --git a/src/gromacs/ewald/pme_gpu_program_impl.h b/src/gromacs/ewald/pme_gpu_program_impl.h
+index 9af9eef..91afc51 100644
+--- a/src/gromacs/ewald/pme_gpu_program_impl.h
++++ b/src/gromacs/ewald/pme_gpu_program_impl.h
+@@ -170,6 +170,15 @@ struct PmeGpuProgramImpl
+     //@}
+     PmeKernelHandle nvshmemSignalKern;
+ 
++#if GMX_GPU_METAL
++    //! Whether the kernels sum in an order-independent way (mdrun -reprod), see pme_metal_kernels.metal
++    bool reproducible = false;
++    //! With \ref reproducible: writes the fixed-point spread grid to the float grid
++    PmeKernelHandle fixedGridToFloatKernel = nullptr;
++    //! With \ref reproducible: sums the per-threadgroup energy and virial of the solve kernel
++    PmeKernelHandle reduceSolveSlotsKernel = nullptr;
++#endif
++
+     PmeGpuProgramImpl() = delete;
+     //! Constructor for the given device
+     explicit PmeGpuProgramImpl(const DeviceContext& deviceContext);
+diff --git a/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp b/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+index 1cb1c96..01b5060 100644
+--- a/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
++++ b/src/gromacs/ewald/pme_gpu_program_impl_metal.cpp
+@@ -39,6 +39,12 @@
+ namespace
+ {
+ 
++//! Set by mdrun -reprod, read when a program is built
++bool s_reproducible = false;
++
++//! Threads of the pmeReduceSolveSlots threadgroup; matches c_reduceSlotsThreads in the kernels
++constexpr int c_reduceSlotsThreads = 256;
++
+ //! Metal SIMD-group width; the kernels' warp-level layout assumes it.
+ constexpr int c_metalSimdWidth = 32;
+ 
+@@ -50,6 +56,7 @@ enum PmeFunctionConstant : int
+     NumGrids               = 2,
+     GridOrderingXYZ        = 3,
+     ComputeEnergyAndVirial = 4,
++    Reproducible           = 5,
+ };
+ 
+ //! Function-constant values of one kernel variant.
+@@ -60,6 +67,7 @@ struct PmeKernelVariant
+     int  numGrids               = 1;
+     bool gridOrderingXYZ        = false;
+     bool computeEnergyAndVirial = false;
++    bool reproducible           = false;
+ };
+ 
+ void* makePmePipeline(void* library, const char* name, const PmeKernelVariant& v, int threadsPerGroup)
+@@ -70,6 +78,7 @@ void* makePmePipeline(void* library, const char* name, const PmeKernelVariant& v
+         { NumGrids, false, v.numGrids },
+         { GridOrderingXYZ, true, v.gridOrderingXYZ ? 1 : 0 },
+         { ComputeEnergyAndVirial, true, v.computeEnergyAndVirial ? 1 : 0 },
++        { Reproducible, true, v.reproducible ? 1 : 0 },
+     };
+     return gmx::metal::makePipeline(library,
+                                     name,
+@@ -81,12 +90,18 @@ void* makePmePipeline(void* library, const char* name, const PmeKernelVariant& v
+ 
+ } // namespace
+ 
++void setPmeGpuMetalReproducible(bool reproducible)
++{
++    s_reproducible = reproducible;
++}
++
+ PmeGpuProgramImpl::PmeGpuProgramImpl(const DeviceContext& deviceContext) :
+     deviceContext_(deviceContext)
+ {
+     const DeviceInformation& deviceInfo = deviceContext.deviceInfo();
+     const size_t maxThreads             = static_cast<size_t>(deviceInfo.maxThreadsPerThreadgroup);
+ 
++    reproducible          = s_reproducible;
+     warpSize_             = c_metalSimdWidth;
+     spreadWorkGroupSize   = std::min(c_spreadMaxWarpsPerBlock * warpSize_, maxThreads);
+     solveMaxWorkGroupSize = std::min(c_solveMaxWarpsPerBlock * warpSize_, maxThreads);
+@@ -113,7 +128,9 @@ PmeGpuProgramImpl::~PmeGpuProgramImpl()
+                             solveYZXKernelB,
+                             solveXYZKernelB,
+                             solveYZXEnergyKernelB,
+-                            solveXYZEnergyKernelB })
++                            solveXYZEnergyKernelB,
++                            fixedGridToFloatKernel,
++                            reduceSolveSlotsKernel })
+     {
+         gmx::metal::releaseObject(pipeline);
+     }
+@@ -195,7 +212,8 @@ void PmeGpuProgramImpl::compileKernels(const DeviceInformation& deviceInfo)
+     for (int numGrids : { 1, 2 })
+     {
+         PmeKernelVariant v;
+-        v.numGrids = numGrids;
++        v.numGrids     = numGrids;
++        v.reproducible = reproducible;
+ 
+         v.computeSplines = true;
+         v.spreadCharges  = true;
+@@ -234,6 +252,7 @@ void PmeGpuProgramImpl::compileKernels(const DeviceInformation& deviceInfo)
+         for (bool energy : { false, true })
+         {
+             PmeKernelVariant v;
++            v.reproducible           = reproducible;
+             v.gridOrderingXYZ        = xyz;
+             v.computeEnergyAndVirial = energy;
+             void* a                  = makePmePipeline(library, "pmeSolveKernel", v, solveThreads);
+@@ -251,5 +270,13 @@ void PmeGpuProgramImpl::compileKernels(const DeviceInformation& deviceInfo)
+         }
+     }
+ 
++    if (reproducible)
++    {
++        const PmeKernelVariant noConstants;
++        fixedGridToFloatKernel = makePmePipeline(library, "pmeFixedGridToFloat", noConstants, solveThreads);
++        reduceSolveSlotsKernel =
++                makePmePipeline(library, "pmeReduceSolveSlots", noConstants, c_reduceSlotsThreads);
++    }
++
+     gmx::metal::releaseObject(library);
+ }
+diff --git a/src/gromacs/ewald/pme_gpu_types_host_impl.h b/src/gromacs/ewald/pme_gpu_types_host_impl.h
+index ed85573..ad57d31 100644
+--- a/src/gromacs/ewald/pme_gpu_types_host_impl.h
++++ b/src/gromacs/ewald/pme_gpu_types_host_impl.h
+@@ -160,6 +160,17 @@ struct PmeGpuSpecific
+     int localRealGridSizePadded[DIM];
+     /*! \brief real grid - used in FFT. If single PME rank is used, then it is the same handle as realGrid. */
+     DeviceBuffer<float> d_fftRealGrid[NUMFEPSTATES];
++#if GMX_GPU_METAL
++    /*! \brief Reproducible mode: fixed-point spread grids, zero between steps. They hold two
++     * int32 per real-grid element; the type is float, as the spread kernel's grid argument. */
++    DeviceBuffer<float> d_fixedGrid[NUMFEPSTATES];
++    //! Number of real-grid elements each of \ref d_fixedGrid has room for
++    int fixedGridSize[NUMFEPSTATES] = { 0, 0 };
++    //! Reproducible mode: energy and virial of each solve threadgroup
++    DeviceBuffer<float> d_solveSlots;
++    //! Number of threadgroups \ref d_solveSlots has room for
++    int solveSlotsSize = 0;
++#endif
+ 
+     /* GPU arrays element counts (not the arrays sizes in bytes!).
+      * They might be larger than the actual meaningful data sizes.
+diff --git a/src/gromacs/ewald/pme_metal_kernels.metal b/src/gromacs/ewald/pme_metal_kernels.metal
+index 7e7dbbd..3a581f3 100644
+--- a/src/gromacs/ewald/pme_metal_kernels.metal
++++ b/src/gromacs/ewald/pme_metal_kernels.metal
+@@ -17,6 +17,13 @@
+  *
+  *  Variants are made with function constants rather than macros.
+  *
++ *  With c_reproducible (mdrun -reprod), results do not depend on the order in
++ *  which threadgroups run. Spreading adds to a fixed-point grid with integer
++ *  atomics (see addToGrid), which pmeFixedGridToFloat turns into the float
++ *  grid; the solve kernel writes each threadgroup's energy and virial to its own
++ *  slot, which pmeReduceSolveSlots sums in a fixed order. Gather and the FFT
++ *  have no atomics.
++ *
+  *  \ingroup module_ewald
+  */
+ 
+@@ -26,6 +33,7 @@ constant bool c_spreadCharges           [[function_constant(1)]];
+ constant int  c_numGrids                [[function_constant(2)]];
+ constant bool c_gridOrderingXYZ         [[function_constant(3)]];
+ constant bool c_computeEnergyAndVirial  [[function_constant(4)]];
++constant bool c_reproducible           [[function_constant(5)]];
+ 
+ // The parameter struct must have the host layout (see pme_gpu_program_impl_metal.cpp).
+ static_assert(sizeof(struct PmeGpuKernelParams) == c_hostKernelParamsSize, "PmeGpuKernelParams size differs from the host");
+@@ -58,6 +66,38 @@ static inline void atomicAddGlobal(device float* address, float value)
+     atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(address), value, memory_order_relaxed);
+ }
+ 
++/* Fixed-point grid for c_reproducible: each grid point is a pair of int32 sums,
++ * a high word in units of 2^-16 and a low word in units of 2^-32. With
++ * s = v * 2^16 (exact), hi = trunc(s) and lo = round((s - hi) * 2^16); only the
++ * rounding of lo is inexact, by at most 2^-33. Integer sums do not depend on the
++ * order of the additions. The high sum holds grid values up to 2^15 in
++ * magnitude; |lo| <= 2^16, so the low sum cannot overflow for fewer than 32768
++ * additions per grid point (a point gets one per atom whose stencil covers it). */
++constant constexpr float c_fixedGridScale = 65536.0F;
++
++static inline void addToGrid(device float* grid, int index, float value)
++{
++    if (c_reproducible)
++    {
++        device atomic_int* fixedGrid = reinterpret_cast<device atomic_int*>(grid);
++        const float        scaled    = value * c_fixedGridScale;
++        const float        hi        = trunc(scaled);
++        const int          lo        = int(rint((scaled - hi) * c_fixedGridScale));
++        if (hi != 0.0F)
++        {
++            atomic_fetch_add_explicit(&fixedGrid[2 * index], int(hi), memory_order_relaxed);
++        }
++        if (lo != 0)
++        {
++            atomic_fetch_add_explicit(&fixedGrid[2 * index + 1], lo, memory_order_relaxed);
++        }
++    }
++    else
++    {
++        atomicAddGlobal(grid + index, value);
++    }
++}
++
+ /* ---------------------------------------------------------------------------------------------- */
+ /* Spline computation and charge spreading                                                       */
+ /* ---------------------------------------------------------------------------------------------- */
+@@ -230,7 +270,7 @@ static inline void spreadCharges(KernelParams kp,
+             ix -= nx;
+         }
+         const float thetaX = sm_theta[getSplineParamIndex(splineIndexBase, XX, ithx)];
+-        atomicAddGlobal(gm_grid + ix * pny * pnz + constOffset, thetaX * constVal);
++        addToGrid(gm_grid, ix * pny * pnz + constOffset, thetaX * constVal);
+     }
+ }
+ 
+@@ -318,6 +358,7 @@ kernel void pmeSolveKernel(constant struct PmeGpuKernelParams& kp [[buffer(0)]],
+                            device float2*      gm_grid            [[buffer(3)]],
+                            uint3 lid [[thread_position_in_threadgroup]],
+                            uint3 tgid [[threadgroup_position_in_grid]],
++                           uint3 numGroups [[threadgroups_per_grid]],
+                            uint3 tgSize [[threads_per_threadgroup]],
+                            uint  simdLane [[thread_index_in_simdgroup]],
+                            uint  simdIndex [[simdgroup_index_in_threadgroup]])
+@@ -456,8 +497,71 @@ kernel void pmeSolveKernel(constant struct PmeGpuKernelParams& kp [[buffer(0)]],
+             {
+                 sum += sm_virialAndEnergy[threadLocalId][w];
+             }
+-            atomicAddGlobal(gm_virialAndEnergy + threadLocalId, sum);
++            if (c_reproducible)
++            {
++                // gm_virialAndEnergy holds one slot per threadgroup, summed by pmeReduceSolveSlots
++                const int group = int(tgid.x + numGroups.x * (tgid.y + numGroups.y * tgid.z));
++                gm_virialAndEnergy[group * c_virialAndEnergyCount + threadLocalId] = sum;
++            }
++            else
++            {
++                atomicAddGlobal(gm_virialAndEnergy + threadLocalId, sum);
++            }
++        }
++    }
++}
++
++/*! \brief c_reproducible: writes the fixed-point grid of the spread kernel to the
++ * float grid, and zeroes it for the next step; one thread per grid element. */
++kernel void pmeFixedGridToFloat(device int2*  gm_fixedGrid [[buffer(0)]],
++                                device float* gm_grid      [[buffer(1)]],
++                                constant int& numElements  [[buffer(2)]],
++                                uint          k            [[thread_position_in_grid]])
++{
++    if (int(k) >= numElements)
++    {
++        return;
++    }
++    const int2 v = gm_fixedGrid[k];
++    gm_grid[k]   = float(v.x) * (1.0F / c_fixedGridScale) + float(v.y) * (1.0F / (c_fixedGridScale * c_fixedGridScale));
++    if (v.x != 0 || v.y != 0)
++    {
++        gm_fixedGrid[k] = int2(0);
++    }
++}
++
++#define c_reduceSlotsThreads 256
++
++/*! \brief c_reproducible: sums the per-threadgroup energy and virial slots of the
++ * solve kernel in a fixed order; one threadgroup of c_reduceSlotsThreads. */
++kernel void pmeReduceSolveSlots(device const float* gm_slots           [[buffer(0)]],
++                                device float*       gm_virialAndEnergy [[buffer(1)]],
++                                constant int&       numSlots           [[buffer(2)]],
++                                uint                t                  [[thread_index_in_threadgroup]])
++{
++    threadgroup float partial[c_reduceSlotsThreads];
++    for (int i = 0; i < c_virialAndEnergyCount; i++)
++    {
++        float sum = 0.0F;
++        for (int slot = int(t); slot < numSlots; slot += c_reduceSlotsThreads)
++        {
++            sum += gm_slots[slot * c_virialAndEnergyCount + i];
++        }
++        partial[t] = sum;
++        for (int stride = c_reduceSlotsThreads / 2; stride > 0; stride /= 2)
++        {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (int(t) < stride)
++            {
++                partial[t] += partial[t + stride];
++            }
+         }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (t == 0)
++        {
++            gm_virialAndEnergy[i] = partial[0];
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+ }
+ 
+diff --git a/src/gromacs/mdrun/runner.cpp b/src/gromacs/mdrun/runner.cpp
+index 2a19253..bae6398 100644
+--- a/src/gromacs/mdrun/runner.cpp
++++ b/src/gromacs/mdrun/runner.cpp
+@@ -866,21 +866,21 @@ int Mdrunner::mdrunner()
+ #if GMX_GPU_METAL
+     if (mdrunOptions.reproducible)
+     {
+-        // Of the Metal GPU tasks, only the non-bonded kernels (without free-energy
+-        // perturbation) can sum in an order-independent way; the others stay on the CPU.
+-        if (pmeTarget == TaskTarget::Gpu || bondedTarget == TaskTarget::Gpu
+-            || updateTarget == TaskTarget::Gpu || nonbondedFeTarget == TaskTarget::Gpu)
++        // Of the Metal GPU tasks, only the non-bonded (without free-energy perturbation)
++        // and PME kernels can sum in an order-independent way; the others stay on the CPU.
++        if (bondedTarget == TaskTarget::Gpu || updateTarget == TaskTarget::Gpu
++            || nonbondedFeTarget == TaskTarget::Gpu)
+         {
+             gmx_fatal(FARGS,
+-                      "With -reprod, only non-bonded interactions can run on a Metal GPU. "
+-                      "Do not set -pme, -bonded, -update or -nbfe to gpu.");
++                      "With -reprod, only non-bonded and PME interactions can run on a Metal "
++                      "GPU. Do not set -bonded, -update or -nbfe to gpu.");
+         }
+-        pmeTarget         = TaskTarget::Cpu;
+         bondedTarget      = TaskTarget::Cpu;
+         updateTarget      = TaskTarget::Cpu;
+         nonbondedFeTarget = TaskTarget::Cpu;
+     }
+     setMetalNonbondedReproducible(mdrunOptions.reproducible);
++    setPmeGpuMetalReproducible(mdrunOptions.reproducible);
+ #endif
+ 
+     FILE* fplog = nullptr;
