@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 17)
+## Current series: the Metal GPU backend (phase 18)
 
 | Patch | Contents |
 |---|---|
@@ -40,6 +40,7 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0019` | `gpu_utils/`: one shared Metal command queue per thread-MPI rank instead of per process, so ranks' GPU work can overlap |
 | `0020` | `nbnxm/metal/`: faster `-reprod` non-bonded kernel: fixed-point force atomics spread over lanes, and the two SIMD-groups' i-forces summed before one fixed-point addition |
 | `0021` | `gpu_utils/`: pinned host memory (`pmalloc`) wrapped in no-copy Metal buffers, so copies to and from it are direct blits without a staging buffer or CPU copy; `isHostMemoryPinned` for Metal (`GMX_METAL_NO_ZERO_COPY` turns it off) |
+| `0022` | `gpu_utils/`: clears and asynchronous copies batched into the next kernel's command buffer; markers on a rank's shared queue record the last command buffer instead of committing an empty one (`GMX_METAL_NO_BATCHING` turns both off) |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.
