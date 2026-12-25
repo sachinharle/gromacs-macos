@@ -51,6 +51,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 20 | Faster host waits | `gpu_utils/` | **done**: host waits spin on per-command-buffer completion events instead of blocking, so the host resumes 33–41 µs after the GPU finishes instead of 57–74 µs; 1.23× faster at 12k atoms with update on the GPU, within noise elsewhere on a loaded CPU; fusing PME launches was measured first and would gain about 0.2% (patch `0023`) |
 | 21 | Documented cross-queue waits | `gpu_utils/` | **done**: a stream on another queue waits for each earlier unfinished command buffer's own completion event, relying only on documented Metal ordering; markers commit no command buffer in multi-queue mode either (20.8 → 15.8 command buffers per step); no slower (patch `0024`) |
 | 22 | Less host time per step | `gpu_utils/` | **done**: a profile showed the per-step GPU timing read blocking the main thread; GPU timings are now off by default, as with CUDA and SYCL (`GMX_ENABLE_GPU_TIMING=1` turns them on); 1.06–1.13× faster with update on the GPU (patch `0025`) |
+| 23 | Failed command buffers and stuck waits | `gpu_utils/` | **done**: a failed command buffer counts as finished and is reported, even if it never signals; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s), since a GPU fault on this Mac shows as a kernel that never ends; no slower (patch `0026`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1924,4 +1925,73 @@ utility tests also pass with `GMX_ENABLE_GPU_TIMING=1`.
 steps the GPU waits about 53 µs for its commit (17 ms in all, 4% of the
 run). That time is the host's own work between the end-of-step wait and the
 next step's launches.
+
+## Phase 23 details
+
+**The risk.** Since phase 20, host waits spin on each command buffer's
+completion event, and since phase 21, waits from another queue wait for
+those events on the GPU. If a command buffer failed before reaching its
+signal:
+
+- a host wait would spin until its limit for nothing;
+- the failed command buffer would stay first in the stream's list of
+  command buffers in flight, so readiness queries would never report ready;
+- a wait on another queue might never be released.
+
+**What makes a command buffer fail?** A standalone test on the M4 Pro
+committed a command buffer meant to fail, a healthy one after it on the
+same queue, and a wait for the first one's signal on another queue:
+
+| Failure tried | Result |
+|---|---|
+| a kernel writing 1 TiB past the end of a buffer | completed, no error; every signal arrived |
+| a kernel using a buffer whose memory was purged | completed, no error; every signal arrived |
+| a kernel that never ends | not stopped by the system within 120 s; freed when the process was killed |
+
+So no failed command buffer could be produced on this Mac. A GPU fault
+showed instead as a kernel that never ends, and every wait behind it waited
+for ever. That was already true before phase 20: `waitUntilCompleted` waits
+for ever too. After the process was killed, the GPU worked normally and
+its utilization was back at its usual background level.
+
+**The change** (`gpu_utils/metal_runtime.mm`, patch `0026`):
+
+- A command buffer counts as finished when it has signalled or when its
+  status is completed or error. An error is reported as before, with the
+  error Metal gives.
+- Every host wait gives up after `GMX_METAL_WAIT_TIMEOUT_S` seconds
+  (default 60; `0` waits for ever) and stops mdrun with an error naming the
+  wait and the status of the command buffer it waited for:
+
+  ```
+  A Metal GPU wait (host sync) has not finished after 60 s; the command
+  buffer waited for is committed. The GPU is probably stuck in a kernel, or
+  waiting on another queue for work that failed. Set
+  GMX_METAL_WAIT_TIMEOUT_S to wait longer (0: no limit).
+  ```
+
+- `waitUntilCompleted` cannot time out, so the blocking fallback after
+  spinning, the timing reads (`GMX_ENABLE_GPU_TIMING=1`) and the trace
+  writer now poll the status with 20 µs sleeps. Spinning is unchanged.
+  With `GMX_METAL_SPIN_US=0`, every wait now polls.
+
+**Tested.**
+
+- The message above, with the limit set to 1 µs and spinning off: mdrun
+  stopped at its first host wait with exit status 1. With the limit off,
+  the same run finished.
+- `validate-metal.sh` passes in full, with every `-reprod` case repeating
+  bit for bit, by default and with `GMX_METAL_MULTI_QUEUE=1`.
+- The 104 tests pass. `gpu_utils-test` passes with
+  `GMX_METAL_MULTI_QUEUE=1`, `GMX_METAL_SPIN_US=0` (alone and with
+  multi-queue), and `GMX_ENABLE_GPU_TIMING=1`.
+- Not tested: a command buffer that really fails, since none could be made
+  to; and a stuck kernel inside mdrun, which would need a fault in a
+  GROMACS kernel.
+
+**Speed** (ns/day, phase 22 and this binary, interleaved pairs of
+2000-step runs; another job loaded the CPU): within the noise. Median ratios
+of 5 pairs were 0.95–1.08×. The one below 1, lysozyme with update on the
+GPU (0.95×, 1 of 5 faster), was 1.03× and 6 of 10 faster when run again
+with 10 pairs.
 
