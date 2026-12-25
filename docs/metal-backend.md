@@ -50,6 +50,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 19 | Trace tool | `scripts/`, `docs/` | **done**: `scripts/metal-trace.py` summarizes a `GMX_METAL_TRACE` trace (GPU time per kernel, idle time and its cause, command buffers and host waits per step) and compares two (no patch) |
 | 20 | Faster host waits | `gpu_utils/` | **done**: host waits spin on per-command-buffer completion events instead of blocking, so the host resumes 33–41 µs after the GPU finishes instead of 57–74 µs; 1.23× faster at 12k atoms with update on the GPU, within noise elsewhere on a loaded CPU; fusing PME launches was measured first and would gain about 0.2% (patch `0023`) |
 | 21 | Documented cross-queue waits | `gpu_utils/` | **done**: a stream on another queue waits for each earlier unfinished command buffer's own completion event, relying only on documented Metal ordering; markers commit no command buffer in multi-queue mode either (20.8 → 15.8 command buffers per step); no slower (patch `0024`) |
+| 22 | Less host time per step | `gpu_utils/` | **done**: a profile showed the per-step GPU timing read blocking the main thread; GPU timings are now off by default, as with CUDA and SYCL (`GMX_ENABLE_GPU_TIMING=1` turns them on); 1.06–1.13× faster with update on the GPU (patch `0025`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1845,4 +1846,82 @@ together with `GMX_METAL_NO_BATCHING=1` or `GMX_METAL_SPIN_US=0`.
 another queue may never be released. Before, the signal came from a later
 command buffer. Whether Metal still runs the signal of a failed command
 buffer was not tested.
+
+## Phase 22 details
+
+**Profile.** Phase 22 set out to cut the host's time per step. `sample`
+(macOS's sampling profiler) ran on `mdrun` for 8 s: 12,165 atoms, update
+on the GPU, non-bonded and PME on the GPU. It found 64% of the main
+thread's samples in one place:
+
+```
+do_force → gpu_wait_finish_task → gpu_try_finish_task
+  → metal::timingEventMilliseconds → -[MTLCommandBuffer waitUntilCompleted]
+```
+
+The non-bonded wait itself already spun on the completion event (phase 20).
+But GPU timings were on by default on Metal, as on OpenCL. Reading the
+kernel's time needs the command buffer's `GPUStartTime` and `GPUEndTime`,
+which Metal gives only once the command buffer is complete. So each step
+went back to a blocking wait.
+
+**When the host sees "complete".** The phase 20 latency test was extended,
+with medians of 300 on the M4 Pro, from the end of the GPU work:
+
+| Host sees | Median |
+|---|---|
+| the completion event's value (spinning) | 49 µs |
+| `waitUntilCompleted` return | 74 µs |
+| `status` reach completed (spinning on it) | 71 µs |
+| `status` reach completed, spinning after the event | 72 µs |
+
+Spinning on the status does not help: Metal itself marks the command buffer
+complete about 70 µs after the GPU ends. Timing reads therefore cost about
+25 µs more per step than the wait they follow, plus a blocking wake-up.
+
+**Tried and dropped: reading the times later.** One version kept each
+incomplete timing command buffer and read it at a later step. The totals
+were unchanged (8.27 s against 8.45 s of GPU time over 40,000 steps). But
+GROMACS files each read under the current step's kind: "Nonbonded F+ene
+k." rose from 0.26 to 1.07 ms per step, because energy steps picked up the
+previous step's force-only time. A misleading table is worse than none.
+
+**The change** (`gpu_utils/gpu_utils.cpp`, patch `0025`): GPU timings are
+off by default on Metal, as GROMACS already does for CUDA and SYCL.
+`GMX_ENABLE_GPU_TIMING=1` turns them on, with exact, blocking reads as
+before. Without it, the log has no "GPU timings" table; `GMX_METAL_TRACE`
+and `scripts/metal-trace.py` (phase 19) give per-kernel GPU times without
+slowing the run.
+
+After the change, the same profile has 73% of the main thread spinning in
+`waitMarker` (waiting for the step's velocities) and 4% in the PME
+synchronization. The host now mostly waits for the GPU. What is left of
+the host's own work is about a fifth of the step, spread over force setup,
+the update and `compute_globals`, with no single large item.
+
+**Speed** (ns/day, the same binary with `GMX_ENABLE_GPU_TIMING=1` and
+without, 10 interleaved pairs of 2000-step runs, non-bonded and PME on the
+GPU; another job used about 8 CPU cores throughout):
+
+| System | Update | Timing on | Timing off (new default) | Ratio (median of pairs) | Faster in |
+|---|---|---|---|---|---|
+| Lysozyme, 3,775 atoms | CPU | 219 | 228 | 1.02× | 6 of 10 |
+| Lysozyme, 3,775 atoms | GPU | 347 | 366 | 1.06× | 7 of 10 |
+| Water, 12,165 atoms | CPU | 155 | 154 | 0.96× | 4 of 10 |
+| Water, 12,165 atoms | GPU | 348 | 404 | 1.13× | 9 of 10 |
+| Water, 33,675 atoms | CPU | 123 | 120 | 0.98× | 5 of 10 |
+| Water, 33,675 atoms | GPU | 221 | 239 | 1.09× | 9 of 10 |
+
+With update on the GPU, the host waits for the GPU every step, so the
+timing read was on the critical path. With update on the CPU, the host has
+its own work while the GPU runs, and no change shows beyond the noise.
+
+`validate-metal.sh` passes in full, with every `-reprod` case repeating bit
+for bit. The 104 tests pass, and the mdrun, non-bonded, Ewald and GPU
+utility tests also pass with `GMX_ENABLE_GPU_TIMING=1`.
+
+**Still open.** The late PME spread from phase 20 remains: in 324 of 900
+steps the GPU waits about 53 µs for its commit (17 ms in all, 4% of the
+run). That time is the host's own work between the end-of-step wait and the
+next step's launches.
 
