@@ -1,0 +1,54 @@
+From 90473288aa0a88da2539033702c595d3b9329be8 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:44:22 +0530
+Subject: [PATCH] Metal: GPU timings off by default, as with CUDA and SYCL
+
+The GPU timing table needs each timed command buffer's GPU start and
+end times, which Metal gives only once the command buffer is complete.
+The host sees that about 70 us after the GPU finishes (median 71 us on
+an M4 Pro, whether it blocks or spins on the status), while a host wait
+on the command buffer's completion event ends about 50 us after. So
+reading the non-bonded kernel's time every step put a blocking wait
+back on the critical path: in a profile at 12,165 atoms with update on
+the GPU, 64% of the main thread's samples were in that wait.
+
+Reading the times later instead moves them between the table's rows,
+because GROMACS files each read under the current step's kind (with or
+without energies). So timings are now off by default on Metal, as with
+CUDA and SYCL, and GMX_ENABLE_GPU_TIMING turns them on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/gpu_utils.cpp | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/gpu_utils.cpp b/src/gromacs/gpu_utils/gpu_utils.cpp
+index 3ee2567..5f7fac4 100644
+--- a/src/gromacs/gpu_utils/gpu_utils.cpp
++++ b/src/gromacs/gpu_utils/gpu_utils.cpp
+@@ -62,17 +62,22 @@ const char* enumValueToString(GpuApiCallBehavior enumValue)
+ 
+ bool decideGpuTimingsUsage()
+ {
+-    if (GMX_GPU_CUDA || GMX_GPU_SYCL)
++    if (GMX_GPU_CUDA || GMX_GPU_SYCL || GMX_GPU_METAL)
+     {
+         /* CUDA: timings are incorrect with multiple streams.
+          * This is the main reason why they are disabled by default.
+          * TODO: Consider turning on by default when we can detect nr of streams.
+          *
+          * SYCL: compilers and runtimes change rapidly, so we disable timings by default
+-         * to avoid any possible overhead. */
++         * to avoid any possible overhead.
++         *
++         * Metal: a command buffer's GPU times can be read only once it is
++         * complete, which the host sees about 70 us after the GPU finishes,
++         * long after a host wait on its completion event has ended. Reading
++         * them every step held mdrun back by up to a fifth. */
+         return (std::getenv("GMX_ENABLE_GPU_TIMING") != nullptr);
+     }
+-    else if (GMX_GPU_OPENCL || GMX_GPU_METAL)
++    else if (GMX_GPU_OPENCL)
+     {
+         return (std::getenv("GMX_DISABLE_GPU_TIMING") == nullptr);
+     }

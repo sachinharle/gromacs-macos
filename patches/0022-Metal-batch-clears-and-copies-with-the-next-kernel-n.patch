@@ -1,0 +1,462 @@
+From 704290fdfa22e47ee1b8db6cdea4e3fa0551744e Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:06:45 +0530
+Subject: [PATCH] Metal: batch clears and copies with the next kernel; no empty
+ markers
+
+Every clear, copy and event marker was a command buffer of its own:
+about 19 per step with update on the CPU. Each costs the GPU time to
+start; an empty marker command buffer alone took about 19 us.
+
+Clears and asynchronous host-to-device and device-to-device copies are
+now encoded into the stream's open command buffer. The next kernel
+launch is encoded into it too and commits it, so kernels are never
+held back. Anything the host or another queue may wait for commits the
+open command buffer first: markers, stream synchronization, device-to-
+host copies, synchronous copies and operations with a timing event.
+
+On a rank's shared queue (the default), a marker records the last
+command buffer committed instead of committing an empty one with a
+shared-event signal: streams on the same queue need no GPU wait, and
+the host waits for that command buffer. A wait from another queue
+signals the event when it is enqueued. With GMX_METAL_MULTI_QUEUE,
+markers keep their own signalling command buffer.
+GMX_METAL_NO_BATCHING turns both changes off.
+
+DeviceEvent now tracks whether it is marked separately, since a marker
+may have no command buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/device_event_metal.h |   2 +-
+ src/gromacs/gpu_utils/metal_runtime.h      |  20 +-
+ src/gromacs/gpu_utils/metal_runtime.mm     | 237 +++++++++++++++------
+ 3 files changed, 189 insertions(+), 70 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/device_event_metal.h b/src/gromacs/gpu_utils/device_event_metal.h
+index 89ceedb..30e402f 100644
+--- a/src/gromacs/gpu_utils/device_event_metal.h
++++ b/src/gromacs/gpu_utils/device_event_metal.h
+@@ -50,7 +50,7 @@ public:
+         GMX_RELEASE_ASSERT(isMarked(), "Can not check the status of unmarked event");
+         return gmx::metal::isMarkerReady(marker_);
+     }
+-    inline bool isMarked() const { return marker_.commandBuffer != nullptr; }
++    inline bool isMarked() const { return marker_.marked; }
+     inline void reset() { gmx::metal::releaseMarker(&marker_); }
+ 
+ private:
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+index 6ffbf79..dc00c7b 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.h
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -12,9 +12,15 @@
+  * in metal_runtime.mm.
+  *
+  * Execution model:
+- *  - A DeviceStream owns one MTLCommandQueue. Every enqueued operation is
+- *    encoded in its own command buffer and committed at once, so work runs in
+- *    submission order with Metal's automatic hazard tracking.
++ *  - A DeviceStream owns one MTLCommandQueue (by default shared by all the
++ *    streams of a rank). Kernel launches are committed at once. Clears and
++ *    asynchronous copies are encoded into an open command buffer that the
++ *    next kernel launch, marker or host wait commits, so they share a
++ *    command buffer with the work after them (GMX_METAL_NO_BATCHING turns
++ *    this off). Work runs in submission order with Metal's automatic hazard
++ *    tracking.
++ *  - Markers on a rank's shared queue record the last command buffer
++ *    committed instead of committing an empty one.
+  *  - Buffers use shared storage (unified memory).
+  *  - Pinned host memory (pmalloc, which HostVector uses with
+  *    PinningPolicy::PinnedIfSupported) is page-aligned memory wrapped in a
+@@ -118,9 +124,11 @@ void clearBuffer(Stream* stream, void* buffer, size_t offset, size_t bytes);
+ struct Marker
+ {
+     Stream*  stream = nullptr;
+-    uint64_t value  = 0; //!< shared-event value signalled at this point
+-    uint64_t seq    = 0; //!< submission sequence number of the marker
+-    void*    commandBuffer = nullptr; //!< retained
++    uint64_t value  = 0; //!< shared-event value signalled at this point; 0 if none was encoded
++    uint64_t seq    = 0; //!< number of command buffers committed to the stream at the marker
++    //! Retained; the stream's work up to the marker is done when it completes. Null if there was none.
++    void* commandBuffer = nullptr;
++    bool  marked        = false;
+ };
+ 
+ Marker markStream(Stream* stream);
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index 122bd40..2b8d6d5 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -58,6 +58,9 @@
+     uint64_t                    seq        = 0; //!< number of command buffers committed
+     id<MTLCommandBuffer>        lastCommitted;
+     std::deque<PendingHostCopy> pending;
++    //! Encoded but not committed: clears and asynchronous copies wait here for the next kernel.
++    id<MTLCommandBuffer>        open;
++    std::string                 openLabel; //!< trace label of \c open
+     std::mutex                  mutex;
+     int                         traceId   = 0;
+     int                         sharedRefs = 0; //!< > 0 for a rank's shared stream: the streams using it
+@@ -549,9 +552,10 @@ void destroyStream(Stream* stream)
+     return cb;
+ }
+ 
+-void commitCommandBuffer(Stream* stream, id<MTLCommandBuffer> cb, void** timingEvent)
++//! Commit \p cb, recording it in the trace as \p label. Caller holds the mutex.
++void commitLocked(Stream* stream, id<MTLCommandBuffer> cb, const std::string& label, void** timingEvent)
+ {
+-    std::lock_guard<std::mutex> lock(stream->mutex);
++    traceCommandBuffer(stream, cb, label);
+     [cb commit];
+     stream->lastCommitted = cb;
+     stream->seq++;
+@@ -561,6 +565,73 @@ void commitCommandBuffer(Stream* stream, id<MTLCommandBuffer> cb, void** timingE
+     }
+ }
+ 
++/* Command batching. Each command buffer costs the GPU time to start, so
++ * clears and asynchronous copies, which are usually followed at once by the
++ * kernel that uses them, are encoded into the stream's open command buffer
++ * instead of one of their own. The next kernel launch is encoded into the
++ * same command buffer and commits it, so kernels never wait. Anything the
++ * host or another queue may wait for commits the open command buffer first:
++ * markers, synchronization, device-to-host copies, synchronous copies, and
++ * operations that ask for a timing event. GMX_METAL_NO_BATCHING turns
++ * batching off. */
++bool batchingEnabled()
++{
++    static const bool s_enabled = !std::getenv("GMX_METAL_NO_BATCHING");
++    return s_enabled;
++}
++
++//! Commit the open command buffer, if any. Caller holds the mutex.
++void flushOpenLocked(Stream* stream)
++{
++    if (stream->open)
++    {
++        id<MTLCommandBuffer> cb = stream->open;
++        stream->open            = nil;
++        commitLocked(stream, cb, stream->openLabel, nullptr);
++    }
++}
++
++/*! \brief The command buffer to encode a new operation into. Caller holds the mutex.
++ *
++ * That is the open command buffer (made if there is none), unless batching is
++ * off or \p ownBuffer asks for a command buffer of its own (an operation with a
++ * timing event, which must time only that operation): then the open command
++ * buffer is committed first. */
++id<MTLCommandBuffer> acquireLocked(Stream* stream, bool ownBuffer)
++{
++    if (ownBuffer || !batchingEnabled())
++    {
++        flushOpenLocked(stream);
++        return beginCommandBuffer(stream);
++    }
++    if (!stream->open)
++    {
++        stream->open = beginCommandBuffer(stream);
++        stream->openLabel.clear();
++    }
++    return stream->open;
++}
++
++/*! \brief Finish an operation encoded into \p cb from acquireLocked. Caller holds the mutex.
++ *
++ * With \p keepOpen an operation in the open command buffer leaves it open;
++ * otherwise \p cb is committed. */
++void releaseLocked(Stream* stream, id<MTLCommandBuffer> cb, const std::string& label, bool keepOpen, void** timingEvent)
++{
++    if (cb != stream->open)
++    {
++        commitLocked(stream, cb, label, timingEvent);
++        return;
++    }
++    stream->openLabel += (stream->openLabel.empty() ? "" : "+") + label;
++    if (keepOpen && !timingEvent)
++    {
++        return;
++    }
++    stream->open = nil;
++    commitLocked(stream, cb, stream->openLabel, timingEvent);
++}
++
+ } // namespace
+ 
+ void synchronizeStream(Stream* stream)
+@@ -568,6 +639,7 @@ void synchronizeStream(Stream* stream)
+     @autoreleasepool
+     {
+         std::lock_guard<std::mutex> lock(stream->mutex);
++        flushOpenLocked(stream);
+         if (stream->lastCommitted)
+         {
+             const double waitStart = hostTimeSeconds();
+@@ -596,16 +668,23 @@ void copyToBuffer(Stream* stream, void* buffer, size_t offset, const void* host,
+         {
+             source = [device() newBufferWithBytes:host length:bytes options:MTLResourceStorageModeShared];
+         }
+-        id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer]; // retains source
+-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+-        [blit copyFromBuffer:source
+-                 sourceOffset:hostOffset
+-                     toBuffer:(__bridge id<MTLBuffer>)buffer
+-            destinationOffset:offset
+-                         size:bytes];
+-        [blit endEncoding];
+-        traceCommandBuffer(stream, cb, (zeroCopy ? "copy H2D pinned " : "copy H2D ") + std::to_string(bytes));
+-        commitCommandBuffer(stream, cb, timingEvent);
++        id<MTLCommandBuffer> cb;
++        {
++            std::lock_guard<std::mutex> lock(stream->mutex);
++            cb = acquireLocked(stream, timingEvent != nullptr); // retains source
++            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++            [blit copyFromBuffer:source
++                     sourceOffset:hostOffset
++                         toBuffer:(__bridge id<MTLBuffer>)buffer
++                destinationOffset:offset
++                             size:bytes];
++            [blit endEncoding];
++            releaseLocked(stream,
++                          cb,
++                          (zeroCopy ? "copy H2D pinned " : "copy H2D ") + std::to_string(bytes),
++                          !sync,
++                          timingEvent);
++        }
+         if (sync)
+         {
+             [cb waitUntilCompleted];
+@@ -631,7 +710,10 @@ void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, siz
+         {
+             target = [device() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+         }
+-        id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer];
++        std::lock_guard<std::mutex> lock(stream->mutex);
++        // The host will wait for this copy, so it is committed now, with any
++        // work batched before it.
++        id<MTLCommandBuffer>      cb   = acquireLocked(stream, timingEvent != nullptr);
+         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+         [blit copyFromBuffer:(__bridge id<MTLBuffer>)buffer
+                  sourceOffset:offset
+@@ -639,16 +721,7 @@ void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, siz
+             destinationOffset:hostOffset
+                          size:bytes];
+         [blit endEncoding];
+-        traceCommandBuffer(stream, cb, (zeroCopy ? "copy D2H pinned " : "copy D2H ") + std::to_string(bytes));
+-
+-        std::lock_guard<std::mutex> lock(stream->mutex);
+-        [cb commit];
+-        stream->lastCommitted = cb;
+-        stream->seq++;
+-        if (timingEvent)
+-        {
+-            *timingEvent = (__bridge_retained void*)cb;
+-        }
++        releaseLocked(stream, cb, (zeroCopy ? "copy D2H pinned " : "copy D2H ") + std::to_string(bytes), false, timingEvent);
+         if (!zeroCopy)
+         {
+             stream->pending.push_back({ host, target, bytes, cb, stream->seq });
+@@ -675,16 +748,19 @@ void copyBetweenBuffers(Stream* stream, void* dst, void* src, size_t bytes, bool
+     }
+     @autoreleasepool
+     {
+-        id<MTLCommandBuffer>      cb   = beginCommandBuffer(stream);
+-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+-        [blit copyFromBuffer:(__bridge id<MTLBuffer>)src
+-                 sourceOffset:0
+-                     toBuffer:(__bridge id<MTLBuffer>)dst
+-            destinationOffset:0
+-                         size:bytes];
+-        [blit endEncoding];
+-        traceCommandBuffer(stream, cb, "copy D2D " + std::to_string(bytes));
+-        commitCommandBuffer(stream, cb, timingEvent);
++        id<MTLCommandBuffer> cb;
++        {
++            std::lock_guard<std::mutex> lock(stream->mutex);
++            cb                             = acquireLocked(stream, timingEvent != nullptr);
++            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++            [blit copyFromBuffer:(__bridge id<MTLBuffer>)src
++                     sourceOffset:0
++                         toBuffer:(__bridge id<MTLBuffer>)dst
++                destinationOffset:0
++                             size:bytes];
++            [blit endEncoding];
++            releaseLocked(stream, cb, "copy D2D " + std::to_string(bytes), !sync, timingEvent);
++        }
+         if (sync)
+         {
+             [cb waitUntilCompleted];
+@@ -701,12 +777,12 @@ void clearBuffer(Stream* stream, void* buffer, size_t offset, size_t bytes)
+     }
+     @autoreleasepool
+     {
+-        id<MTLCommandBuffer>      cb   = beginCommandBuffer(stream);
+-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        std::lock_guard<std::mutex> lock(stream->mutex);
++        id<MTLCommandBuffer>        cb   = acquireLocked(stream, false);
++        id<MTLBlitCommandEncoder>   blit = [cb blitCommandEncoder];
+         [blit fillBuffer:(__bridge id<MTLBuffer>)buffer range:NSMakeRange(offset, bytes) value:0];
+         [blit endEncoding];
+-        traceCommandBuffer(stream, cb, "clear " + std::to_string(bytes));
+-        commitCommandBuffer(stream, cb, nullptr);
++        releaseLocked(stream, cb, "clear " + std::to_string(bytes), true, nullptr);
+     }
+ }
+ 
+@@ -715,30 +791,47 @@ Marker markStream(Stream* stream)
+     Marker m;
+     @autoreleasepool
+     {
+-        id<MTLCommandBuffer> cb = [stream->queue commandBuffer];
+-        traceCommandBuffer(stream, cb, "marker");
+         std::lock_guard<std::mutex> lock(stream->mutex);
++        flushOpenLocked(stream);
+         m.stream = stream;
+-        m.value  = ++stream->eventValue;
++        m.marked = true;
++        if (stream->sharedRefs > 0 && batchingEnabled())
++        {
++            /* The rank's shared queue: the streams that wait for this marker on
++             * the GPU are on the same queue, where they need no wait, and the
++             * host waits for the last command buffer committed so far. So the
++             * marker needs no command buffer of its own. A wait from another
++             * queue (another rank's) signals the shared event then. */
++            m.seq = stream->seq;
++            if (stream->lastCommitted)
++            {
++                m.commandBuffer = (__bridge_retained void*)stream->lastCommitted;
++            }
++            return m;
++        }
++        id<MTLCommandBuffer> cb = beginCommandBuffer(stream);
++        m.value                 = ++stream->eventValue;
+         [cb encodeSignalEvent:stream->event value:m.value];
+-        [cb commit];
+-        stream->lastCommitted = cb;
+-        m.seq                 = ++stream->seq;
+-        m.commandBuffer       = (__bridge_retained void*)cb;
++        commitLocked(stream, cb, "marker", nullptr);
++        m.seq           = stream->seq;
++        m.commandBuffer = (__bridge_retained void*)cb;
+     }
+     return m;
+ }
+ 
+ void waitMarker(const Marker& marker)
+ {
+-    GMX_RELEASE_ASSERT(marker.commandBuffer, "Can not wait for an unmarked event");
++    GMX_RELEASE_ASSERT(marker.marked, "Can not wait for an unmarked event");
+     @autoreleasepool
+     {
+-        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
+-        const double waitStart = hostTimeSeconds();
+-        [cb waitUntilCompleted];
+-        traceHostWait(cb, "host wait", waitStart);
+-        checkCommandBuffer(cb);
++        if (marker.commandBuffer)
++        {
++            id<MTLCommandBuffer> cb        = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
++            const double         waitStart = hostTimeSeconds();
++            [cb waitUntilCompleted];
++            traceHostWait(cb, "host wait", waitStart);
++            checkCommandBuffer(cb);
++        }
+         std::lock_guard<std::mutex> lock(marker.stream->mutex);
+         flushPendingLocked(marker.stream, marker.seq);
+     }
+@@ -746,13 +839,16 @@ void waitMarker(const Marker& marker)
+ 
+ bool isMarkerReady(const Marker& marker)
+ {
+-    GMX_RELEASE_ASSERT(marker.commandBuffer, "Can not check the status of an unmarked event");
+-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
+-    if (cb.status < MTLCommandBufferStatusCompleted)
++    GMX_RELEASE_ASSERT(marker.marked, "Can not check the status of an unmarked event");
++    if (marker.commandBuffer)
+     {
+-        return false;
++        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)marker.commandBuffer;
++        if (cb.status < MTLCommandBufferStatusCompleted)
++        {
++            return false;
++        }
++        checkCommandBuffer(cb);
+     }
+-    checkCommandBuffer(cb);
+     std::lock_guard<std::mutex> lock(marker.stream->mutex);
+     if (!pendingCompletedLocked(marker.stream, marker.seq))
+     {
+@@ -764,17 +860,30 @@ bool isMarkerReady(const Marker& marker)
+ 
+ void enqueueWaitForMarker(Stream* waitingStream, const Marker& marker)
+ {
+-    GMX_RELEASE_ASSERT(marker.commandBuffer, "Can not enqueue a wait for an unmarked event");
++    GMX_RELEASE_ASSERT(marker.marked, "Can not enqueue a wait for an unmarked event");
+     if (waitingStream == marker.stream)
+     {
+         return; // same queue: already ordered
+     }
+     @autoreleasepool
+     {
++        uint64_t value = marker.value;
++        if (value == 0)
++        {
++            // A marker without a signal (see markStream): signal now, after all
++            // work committed to its queue so far, which includes the marked point.
++            std::lock_guard<std::mutex> lock(marker.stream->mutex);
++            flushOpenLocked(marker.stream);
++            id<MTLCommandBuffer> signal = beginCommandBuffer(marker.stream);
++            value                       = ++marker.stream->eventValue;
++            [signal encodeSignalEvent:marker.stream->event value:value];
++            commitLocked(marker.stream, signal, "marker", nullptr);
++        }
++        std::lock_guard<std::mutex> lock(waitingStream->mutex);
++        flushOpenLocked(waitingStream);
+         id<MTLCommandBuffer> cb = beginCommandBuffer(waitingStream);
+-        [cb encodeWaitForEvent:marker.stream->event value:marker.value];
+-        traceCommandBuffer(waitingStream, cb, "wait");
+-        commitCommandBuffer(waitingStream, cb, nullptr);
++        [cb encodeWaitForEvent:marker.stream->event value:value];
++        commitLocked(waitingStream, cb, "wait", nullptr);
+     }
+ }
+ 
+@@ -791,6 +900,7 @@ void releaseMarker(Marker* marker)
+ bool isStreamIdle(Stream* stream)
+ {
+     std::lock_guard<std::mutex> lock(stream->mutex);
++    flushOpenLocked(stream);
+     if (stream->lastCommitted && stream->lastCommitted.status < MTLCommandBufferStatusCompleted)
+     {
+         return false;
+@@ -917,7 +1027,9 @@ void dispatchSequence(Stream* stream, const Dispatch* dispatches, int numDispatc
+ {
+     @autoreleasepool
+     {
+-        id<MTLCommandBuffer>         cb  = beginCommandBuffer(stream);
++        // Encoded under the lock into the open command buffer, if any, which it then commits.
++        std::lock_guard<std::mutex>  lock(stream->mutex);
++        id<MTLCommandBuffer>         cb  = acquireLocked(stream, timingEvent != nullptr);
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+         for (int d = 0; d < numDispatches; d++)
+         {
+@@ -951,16 +1063,15 @@ void dispatchSequence(Stream* stream, const Dispatch* dispatches, int numDispatc
+                 threadsPerThreadgroup:MTLSizeMake(dispatch.threads[0], dispatch.threads[1], dispatch.threads[2])];
+         }
+         [enc endEncoding];
++        std::string label;
+         if (trace())
+         {
+-            std::string label;
+             for (int d = 0; d < numDispatches; d++)
+             {
+                 label += (d > 0 ? "+" : "") + pipelineName(dispatches[d].pipeline);
+             }
+-            traceCommandBuffer(stream, cb, label);
+         }
+-        commitCommandBuffer(stream, cb, timingEvent);
++        releaseLocked(stream, cb, label, false, timingEvent);
+     }
+ }
+ 

@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 5)
+## Current series: the Metal GPU backend (phase 23)
 
 | Patch | Contents |
 |---|---|
@@ -30,6 +30,21 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0009` | `listed_forces/`: the MSL bonded kernel and its launcher; `Bonded` capability |
 | `0010` | `gpu_utils/`: one Metal command queue for all streams (`GMX_METAL_MULTI_QUEUE` for one per stream); the `GMX_METAL_TRACE` command-buffer trace; run-time threadgroup memory for dispatches |
 | `0011` | `fft/`: paired real lines in the real-to-complex and complex-to-real passes; one specialized pipeline per pass |
+| `0012` | `nbnxm/`: MSL free-energy kernels (perturbed pairs and foreign λ) and their launcher; the A/B charge and LJ parameter upload for Metal |
+| `0013` | `gpu_utils/`, `taskassignment/`: `NonbondedFE` capability for Metal, so `mdrun -nbfe gpu` works; refuses LJ-PME and `delta-lambda` with Metal |
+| `0014` | `fft/`: symmetric radix-11 and radix-13 butterflies with literal coefficients in the Metal FFT |
+| `0015` | `nbnxm/`, `mdrun/`, `taskassignment/`: reproducible Metal non-bonded kernels (fixed-point force sums, fixed-order energy and shift-force reductions), so `mdrun -reprod -nb gpu` works |
+| `0016` | `ewald/`, `mdrun/`: reproducible Metal PME kernels (fixed-point charge spreading, fixed-order solve energy and virial), so `-reprod` can run PME on the GPU too |
+| `0017` | `listed_forces/`, `mdlib/`, `gpu_utils/`: reproducible Metal bonded kernel (fixed-point sums) and update kernels (LINCS corrections summed in a fixed order, per-threadgroup virial slots); one `metal::setReproducible()` switch for all Metal kernels; `metal::ScratchBuffer` |
+| `0018` | `nbnxm/metal/`, `mdrun/`: reproducible Metal free-energy kernels (fixed-point forces, per-entry slots summed in a fixed order by `nbnxm_fep_reduce`), so `-nbfe gpu -reprod` is allowed |
+| `0019` | `gpu_utils/`: one shared Metal command queue per thread-MPI rank instead of per process, so ranks' GPU work can overlap |
+| `0020` | `nbnxm/metal/`: faster `-reprod` non-bonded kernel: fixed-point force atomics spread over lanes, and the two SIMD-groups' i-forces summed before one fixed-point addition |
+| `0021` | `gpu_utils/`: pinned host memory (`pmalloc`) wrapped in no-copy Metal buffers, so copies to and from it are direct blits without a staging buffer or CPU copy; `isHostMemoryPinned` for Metal (`GMX_METAL_NO_ZERO_COPY` turns it off) |
+| `0022` | `gpu_utils/`: clears and asynchronous copies batched into the next kernel's command buffer; markers on a rank's shared queue record the last command buffer instead of committing an empty one (`GMX_METAL_NO_BATCHING` turns both off) |
+| `0023` | `gpu_utils/`: every command buffer signals its own completion event; host waits spin on them before blocking (`GMX_METAL_SPIN_US`, default 5000) |
+| `0024` | `gpu_utils/`: waits from another queue wait for each earlier unfinished command buffer's completion event; markers commit no command buffer in multi-queue mode |
+| `0025` | `gpu_utils/`: GPU timings off by default on Metal, as with CUDA and SYCL (`GMX_ENABLE_GPU_TIMING` turns them on) |
+| `0026` | `gpu_utils/`: failed command buffers count as finished and are reported; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s) |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.
