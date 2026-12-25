@@ -1,0 +1,492 @@
+From f834491a727167c91d24ef80b42ce0e81d39cdb6 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Thu, 24 Dec 2026 19:53:36 +0530
+Subject: [PATCH] Metal: reproducible free-energy kernels for mdrun -reprod
+
+With mdrun -reprod, the free-energy non-bonded kernels can now run on
+the Metal GPU too (-nbfe gpu), so every Metal GPU kernel has an
+order-independent mode. -nbfe auto still keeps perturbed pairs on the
+CPU, as upstream does.
+
+- Forces go to the fixed-point force buffer of the non-bonded kernel
+  (int32 pairs, units of 1 and 2^-16 kJ/mol/nm, integer atomics), and
+  nbnxm_fixed_to_f adds them to the float forces.
+- Each SIMD-group writes its energies, dV/dlambda and i-atom force to its
+  own slot (the foreign kernel: the energies and dV/dlambda at every
+  lambda). nbnxm_fep_reduce sums the slots in a fixed order, the shift
+  forces per shift vector.
+- All of it runs in one command buffer, queued after the non-bonded
+  kernel in the same stream, so the two add their sums in a fixed order.
+
+The default kernels are unchanged: a function constant selects the mode.
+---
+ src/gromacs/mdrun/runner.cpp                  |  13 +-
+ .../nbnxm/metal/nbnxm_fep_metal_kernels.metal | 165 +++++++++++++++++-
+ src/gromacs/nbnxm/metal/nbnxm_metal.cpp       | 123 ++++++++++++-
+ src/gromacs/nbnxm/metal/nbnxm_metal_types.h   |  19 ++
+ 4 files changed, 304 insertions(+), 16 deletions(-)
+
+diff --git a/src/gromacs/mdrun/runner.cpp b/src/gromacs/mdrun/runner.cpp
+index fdfc40b..2574e57 100644
+--- a/src/gromacs/mdrun/runner.cpp
++++ b/src/gromacs/mdrun/runner.cpp
+@@ -867,18 +867,7 @@ int Mdrunner::mdrunner()
+     auto bondedTarget      = findTaskTarget(bonded_opt);
+     auto updateTarget      = findTaskTarget(update_opt);
+ #if GMX_GPU_METAL
+-    if (mdrunOptions.reproducible)
+-    {
+-        // All Metal GPU tasks but the free-energy non-bonded kernels can sum in an
+-        // order-independent way; those stay on the CPU.
+-        if (nonbondedFeTarget == TaskTarget::Gpu)
+-        {
+-            gmx_fatal(FARGS,
+-                      "With -reprod, free-energy perturbed non-bonded interactions cannot run "
+-                      "on a Metal GPU. Do not set -nbfe to gpu.");
+-        }
+-        nonbondedFeTarget = TaskTarget::Cpu;
+-    }
++    // All Metal GPU kernels can sum in an order-independent way for -reprod.
+     gmx::metal::setReproducible(mdrunOptions.reproducible);
+ #endif
+ 
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal b/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal
+index cf4f0f2..a8528b4 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal
++++ b/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal
+@@ -17,6 +17,14 @@
+  *  - nbnxm_fep_foreign_kernel: energies and dV/dlambda at the current lambda
+  *    (index 0) and at every foreign lambda (index 1..nLambda).
+  *
++ *  With kReproducible (mdrun -reprod) no float atomics are used, so the sums do
++ *  not depend on the order in which SIMD-groups run: forces go to the
++ *  fixed-point force buffer of the non-bonded kernel (int32 pairs in units of
++ *  1 and 2^-16 kJ/mol/nm, summed with integer atomics; nbnxm_fixed_to_f then
++ *  adds them to the float forces), and each SIMD-group writes its energies,
++ *  dV/dlambda and i-atom force to its own slot, which nbnxm_fep_reduce sums in
++ *  a fixed order.
++ *
+  *  Both Ewald flavours use the analytical Ewald correction, as the Metal
+  *  non-bonded kernel does. LJ-PME is not supported (mdrun keeps such runs on
+  *  the CPU).
+@@ -33,6 +41,7 @@ constant int  kElec           [[function_constant(0)]];
+ constant int  kVdw            [[function_constant(1)]];
+ constant bool kVdwCutoffCheck [[function_constant(2)]]; // twin cut-off (rvdw < rcoulomb)
+ constant bool kCalcEnergies   [[function_constant(3)]];
++constant bool kReproducible   [[function_constant(4)]]; // mdrun -reprod, see the file comment
+ 
+ constant constexpr int   c_centralShift = 22;
+ constant constexpr float c_minDist2     = 3.82e-07f; // c_nbnxnMinDistanceSquared
+@@ -141,6 +150,42 @@ static inline void atomicAdd3(device atomic_float* f, int a, float3 v)
+     atomic_fetch_add_explicit(&f[3 * a + 2], v.z, memory_order_relaxed);
+ }
+ 
++//! kReproducible: the fixed-point format of nbnxm_metal_kernels.metal (atomicAddFixed).
++constant constexpr float c_fixedLoScale = 65536.0f;
++
++static inline void atomicAddFixed(device atomic_int* fFixed, int k, float v)
++{
++    const float hi = trunc(v);
++    const int   lo = int(rint((v - hi) * c_fixedLoScale));
++    if (lo != 0)
++    {
++        atomic_fetch_add_explicit(&fFixed[2 * k + 1], lo, memory_order_relaxed);
++    }
++    if (hi != 0.0f)
++    {
++        atomic_fetch_add_explicit(&fFixed[2 * k], int(hi), memory_order_relaxed);
++    }
++}
++
++//! Adds \p v to the force of atom \p a: float atomics, or fixed point with kReproducible.
++static inline void addForce(device atomic_float* f, int a, float3 v)
++{
++    if (kReproducible)
++    {
++        device atomic_int* fFixed = reinterpret_cast<device atomic_int*>(f);
++        atomicAddFixed(fFixed, 3 * a, v.x);
++        atomicAddFixed(fFixed, 3 * a + 1, v.y);
++        atomicAddFixed(fFixed, 3 * a + 2, v.z);
++    }
++    else
++    {
++        atomicAdd3(f, a, v);
++    }
++}
++
++//! kReproducible: values per entry in the slots of nbnxm_fep_kernel (energies, dV/dl, i-force).
++constant constexpr int c_fepSlotStride = 7;
++
+ //! The lambda-independent part of a perturbed pair: charges and LJ parameters of both states.
+ struct PairStates
+ {
+@@ -545,7 +590,7 @@ kernel void nbnxm_fep_kernel(device const float4*  xq         [[buffer(0)]],
+         {
+             const float3 fij = in.rv * out.fScal;
+             fci += fij;
+-            atomicAdd3(f, in.aj, -fij);
++            addForce(f, in.aj, -fij);
+         }
+     }
+ 
+@@ -557,6 +602,23 @@ kernel void nbnxm_fep_kernel(device const float4*  xq         [[buffer(0)]],
+         dvdlEl = simd_sum(dvdlEl);
+         dvdlLj = simd_sum(dvdlLj);
+     }
++    if (kReproducible)
++    {
++        // fShift is the slot buffer: this entry's energies and i-force, summed by nbnxm_fep_reduce
++        if (lane == 0)
++        {
++            addForce(f, ai, fci);
++            device float* slot = reinterpret_cast<device float*>(fShift) + c_fepSlotStride * entry;
++            slot[0]            = eLj;
++            slot[1]            = eEl;
++            slot[2]            = dvdlLj;
++            slot[3]            = dvdlEl;
++            slot[4]            = fci.x;
++            slot[5]            = fci.y;
++            slot[6]            = fci.z;
++        }
++        return;
++    }
+     if (lane == 0)
+     {
+         atomicAdd3(f, ai, fci);
+@@ -612,6 +674,17 @@ kernel void nbnxm_fep_foreign_kernel(device const float4*  xq              [[buf
+     const int2   typei      = c_ljComb ? int2(0) : atomTypes4[ai].xy;
+     const float4 ljci       = c_ljComb ? ljComb4[ai] : float4(0.0f);
+ 
++    // kReproducible: eLJForeign is the slot buffer, 4 values per lambda for each
++    // entry, summed by nbnxm_fep_reduce. Only lane 0 writes the entry's slots.
++    device float* slot = reinterpret_cast<device float*>(eLJForeign) + 4 * (p.numLambda + 1) * entry;
++    if (kReproducible && lane == 0)
++    {
++        for (int k = 0; k < 4 * (p.numLambda + 1); k++)
++        {
++            slot[k] = 0.0f;
++        }
++    }
++
+     // Every lane takes part in the SIMD-group sums, so lanes past the end of
+     // the list run the loop with no pair (and contribute zero).
+     for (int j0 = nj0; j0 < nj1; j0 += int(simdWidth))
+@@ -638,7 +711,17 @@ kernel void nbnxm_fep_foreign_kernel(device const float4*  xq              [[buf
+             const float eEl    = simd_sum(out.eEl);
+             const float dvdlLj = simd_sum(out.dvdlLj);
+             const float dvdlEl = simd_sum(out.dvdlEl);
+-            if (lane == 0)
++            if (kReproducible)
++            {
++                if (lane == 0)
++                {
++                    slot[4 * l]     += eLj;
++                    slot[4 * l + 1] += eEl;
++                    slot[4 * l + 2] += dvdlLj;
++                    slot[4 * l + 3] += dvdlEl;
++                }
++            }
++            else if (lane == 0)
+             {
+                 atomic_fetch_add_explicit(&eLJForeign[l], eLj, memory_order_relaxed);
+                 atomic_fetch_add_explicit(&eElecForeign[l], eEl, memory_order_relaxed);
+@@ -648,3 +731,81 @@ kernel void nbnxm_fep_foreign_kernel(device const float4*  xq              [[buf
+         }
+     }
+ }
++
++constant constexpr int c_fepReduceThreads = 256;
++
++//! Shapes of the slots that nbnxm_fep_reduce sums; must match FepReduceDims on the host.
++struct FepReduceDims
++{
++    int numEntries;     //!< slots, one per i-atom entry
++    int stride;         //!< floats per slot
++    int numEnergySets;  //!< lambda values with 4 energy terms each at the start of a slot; 0 to skip
++    int numShiftGroups; //!< 3 * the number of shift vectors to sum the i-force (after the energies) into; 0 to skip
++};
++
++/*! kReproducible: sums the per-entry slots of nbnxm_fep_kernel or
++ * nbnxm_fep_foreign_kernel in a fixed order and adds them to the outputs. One
++ * threadgroup of c_fepReduceThreads per output value: group 4*l + k is energy
++ * term k (LJ, Coulomb, dV/dl LJ, dV/dl Coulomb) at lambda index l, and the
++ * groups after them are the shift-force components, over entries with that
++ * shift. */
++kernel void nbnxm_fep_reduce(device const float*  slots  [[buffer(0)]],
++                             device const int*    shift  [[buffer(1)]],
++                             device float*        out0   [[buffer(2)]],
++                             device float*        out1   [[buffer(3)]],
++                             device float*        out2   [[buffer(4)]],
++                             device float*        out3   [[buffer(5)]],
++                             device float*        fShift [[buffer(6)]],
++                             constant FepReduceDims& d   [[buffer(7)]],
++                             uint g [[threadgroup_position_in_grid]],
++                             uint t [[thread_index_in_threadgroup]])
++{
++    threadgroup float partial[c_fepReduceThreads];
++    const bool isEnergy = int(g) < 4 * d.numEnergySets;
++    int        offset;
++    int        shiftIndex = -1;
++    if (isEnergy)
++    {
++        offset = int(g);
++    }
++    else
++    {
++        const int h = int(g) - 4 * d.numEnergySets;
++        shiftIndex  = h / 3;
++        offset      = 4 * d.numEnergySets + h % 3;
++        if (shiftIndex == c_centralShift)
++        {
++            return; // the whole threadgroup leaves; no shift force for the central box
++        }
++    }
++    float sum = 0.0f;
++    for (int e = int(t); e < d.numEntries; e += c_fepReduceThreads)
++    {
++        if (isEnergy || shift[e] == shiftIndex)
++        {
++            sum += slots[d.stride * e + offset];
++        }
++    }
++    partial[t] = sum;
++    for (int stride = c_fepReduceThreads / 2; stride > 0; stride /= 2)
++    {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (int(t) < stride)
++        {
++            partial[t] += partial[t + stride];
++        }
++    }
++    if (t == 0)
++    {
++        if (isEnergy)
++        {
++            const int    l   = int(g) / 4;
++            device float* out = (g % 4 == 0) ? out0 : (g % 4 == 1) ? out1 : (g % 4 == 2) ? out2 : out3;
++            out[l] += partial[0];
++        }
++        else
++        {
++            fShift[int(g) - 4 * d.numEnergySets] += partial[0];
++        }
++    }
++}
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+index 67fad96..e2aa6f6 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+@@ -13,6 +13,7 @@
+ #include "gmxpre.h"
+ 
+ #include <cstdio>
++#include <algorithm>
+ #include <cstdlib>
+ #include <iterator>
+ #include <string>
+@@ -398,12 +399,17 @@ namespace
+ 
+ //! Free-energy kernels: one 32-wide SIMD-group per i-atom entry, two entries per threadgroup.
+ constexpr int c_fepThreadsPerGroup = 64;
++//! Values per entry in the reproducible-mode slots of nbnxm_fep_kernel; must match c_fepSlotStride
++constexpr int c_fepSlotStride = 7;
++//! Must match c_fepReduceThreads in the kernels
++constexpr int c_fepReduceThreads = 256;
+ constexpr int c_fepEntriesPerGroup = c_fepThreadsPerGroup / 32;
+ 
+ void* getFepPipeline(NbnxmGpu* nb, bool foreign, int elec, int vdw, bool twin, bool energies)
+ {
+     // Keys from bit 22 up are free of the other Metal NB pipelines
+-    const int key = (1 << 22) | (int(foreign) << 12) | elec | (vdw << 2) | (int(twin) << 6) | (int(energies) << 7);
++    const int key = (1 << 22) | (int(foreign) << 12) | elec | (vdw << 2) | (int(twin) << 6)
++                    | (int(energies) << 7) | (int(nb->reproducible) << 13);
+     auto it = nb->pipelines.find(key);
+     if (it != nb->pipelines.end())
+     {
+@@ -418,6 +424,7 @@ void* getFepPipeline(NbnxmGpu* nb, bool foreign, int elec, int vdw, bool twin, b
+         { 1, false, vdw },
+         { 2, true, int(twin) },
+         { 3, true, int(energies) },
++        { 4, true, int(nb->reproducible) },
+     };
+     void* pso = metal::makePipeline(nb->fepLibrary,
+                                     foreign ? "nbnxm_fep_foreign_kernel" : "nbnxm_fep_kernel",
+@@ -429,6 +436,32 @@ void* getFepPipeline(NbnxmGpu* nb, bool foreign, int elec, int vdw, bool twin, b
+     return pso;
+ }
+ 
++//! The reproducible-mode reduction of the free-energy slots.
++void* getFepReducePipeline(NbnxmGpu* nb)
++{
++    const int key = (1 << 22) | (1 << 14);
++    auto      it  = nb->pipelines.find(key);
++    if (it == nb->pipelines.end())
++    {
++        it = nb->pipelines
++                     .emplace(key, metal::makePipeline(nb->fepLibrary, "nbnxm_fep_reduce", nullptr, 0, 32, c_fepReduceThreads))
++                     .first;
++    }
++    return it->second;
++}
++
++//! Makes \p buffer hold at least \p size floats.
++void ensureFepSlots(NbnxmGpu* nb, DeviceBuffer<float>* buffer, int* allocated, int size)
++{
++    if (*allocated < size)
++    {
++        const int numAlloc = size + size / 4;
++        freeDeviceBuffer(buffer);
++        allocateDeviceBuffer(buffer, numAlloc, *nb->deviceContext_);
++        *allocated = numAlloc;
++    }
++}
++
+ } // namespace
+ 
+ void gpu_launch_free_energy_kernel(NbnxmGpu*                 nb,
+@@ -511,6 +544,90 @@ void gpu_launch_free_energy_kernel(NbnxmGpu*                 nb,
+         buf(nbp->allLambdaVdw, adat->xq),
+     };
+ 
++    const bool doForeign = simulationWork.useGpuForeignNonbondedFE && stepWork.computeDhdl && p.numLambda > 0;
++    if (nb->reproducible)
++    {
++        // The kernels write fixed-point forces and per-entry slots; the forces
++        // are converted and the slots summed in a fixed order, all in one
++        // command buffer. The non-bonded kernel was queued before this in the
++        // same stream, so its forces and energies are added first.
++        const int numEntries    = feplist->numiAtoms;
++        const int numSets       = p.numLambda + 1;
++        const int numComponents = 3 * adat->numAtoms;
++        ensureReproducibleBuffers(nb, 0, deviceStream);
++        ensureFepSlots(nb, &nb->fepSlots, &nb->fepSlotsSize, c_fepSlotStride * numEntries);
++        if (doForeign)
++        {
++            ensureFepSlots(nb, &nb->fepForeignSlots, &nb->fepForeignSlotsSize, 4 * numSets * numEntries);
++        }
++
++        metal::KernelArg fepArgs[std::size(args)];
++        std::copy(std::begin(args), std::end(args), fepArgs);
++        fepArgs[1] = buf(nb->fFixed);
++        fepArgs[2] = buf(nb->fepSlots);
++        metal::KernelArg foreignArgs[std::size(args)];
++        std::copy(std::begin(args), std::end(args), foreignArgs);
++        foreignArgs[3] = buf(nb->fepForeignSlots, nb->fepSlots);
++
++        const MetalFepReduceDims dims{ numEntries,
++                                       c_fepSlotStride,
++                                       stepWork.computeEnergy ? 1 : 0,
++                                       stepWork.computeVirial ? 3 * c_numShiftVectors : 0 };
++        const MetalFepReduceDims foreignDims{ numEntries, 4 * numSets, numSets, 0 };
++        const metal::KernelArg   fixedToFArgs[] = { buf(nb->fFixed), buf(adat->f), bytes(numComponents) };
++        const metal::KernelArg   reduceArgs[]   = { buf(nb->fepSlots), buf(feplist->shift),  buf(adat->eLJ),
++                                                    buf(adat->eElec),  buf(adat->dvdlLJ),    buf(adat->dvdlElec),
++                                                    buf(adat->fShift), bytes(dims) };
++        const metal::KernelArg   foreignReduceArgs[] = { buf(nb->fepForeignSlots, nb->fepSlots),
++                                                         buf(feplist->shift),
++                                                         buf(adat->eLJForeign),
++                                                         buf(adat->eElecForeign),
++                                                         buf(adat->dvdlLJForeign),
++                                                         buf(adat->dvdlElecForeign),
++                                                         buf(adat->fShift),
++                                                         bytes(foreignDims) };
++
++        metal::Dispatch dispatches[5];
++        int             numDispatches = 0;
++        auto add = [&](void* pipeline, const metal::KernelArg* a, int numArgs, size_t groups, size_t threads) {
++            metal::Dispatch& d = dispatches[numDispatches++];
++            d.pipeline         = pipeline;
++            d.args             = a;
++            d.numArgs          = numArgs;
++            d.groups[0]        = groups;
++            d.threads[0]       = threads;
++        };
++        add(getFepPipeline(nb, false, elec, vdw, twin, stepWork.computeEnergy), fepArgs, 18, numGroups, c_fepThreadsPerGroup);
++        add(getHelperPipeline(nb, "nbnxm_fixed_to_f", 1 << 23),
++            fixedToFArgs,
++            std::size(fixedToFArgs),
++            divideRoundUp(numComponents, c_reproducibleThreads),
++            c_reproducibleThreads);
++        if (dims.numEnergySets + dims.numShiftGroups > 0)
++        {
++            add(getFepReducePipeline(nb),
++                reduceArgs,
++                std::size(reduceArgs),
++                4 * dims.numEnergySets + dims.numShiftGroups,
++                c_fepReduceThreads);
++        }
++        if (doForeign)
++        {
++            add(getFepPipeline(nb, true, elec, vdw, twin, true),
++                foreignArgs,
++                std::size(foreignArgs),
++                numGroups,
++                c_fepThreadsPerGroup);
++            add(getFepReducePipeline(nb),
++                foreignReduceArgs,
++                std::size(foreignReduceArgs),
++                4 * numSets,
++                c_fepReduceThreads);
++        }
++        metal::dispatchSequence(deviceStream.stream(), dispatches, numDispatches, nullptr);
++        return;
++    }
++
+     metal::dispatch(deviceStream.stream(),
+                     getFepPipeline(nb, false, elec, vdw, twin, stepWork.computeEnergy),
+                     args,
+@@ -519,7 +636,7 @@ void gpu_launch_free_energy_kernel(NbnxmGpu*                 nb,
+                     c_fepThreadsPerGroup,
+                     nullptr);
+ 
+-    if (simulationWork.useGpuForeignNonbondedFE && stepWork.computeDhdl && p.numLambda > 0)
++    if (doForeign)
+     {
+         args[3] = buf(adat->eLJForeign);
+         args[4] = buf(adat->eElecForeign);
+@@ -554,6 +671,8 @@ void gpu_free_platform_specific(NbnxmGpu* nb)
+     freeDeviceBuffer(&nb->fFixed);
+     freeDeviceBuffer(&nb->energySlots);
+     freeDeviceBuffer(&nb->fShiftSlots);
++    freeDeviceBuffer(&nb->fepSlots);
++    freeDeviceBuffer(&nb->fepForeignSlots);
+     metal::releaseObject(nb->library);
+     nb->library = nullptr;
+     if (nb->fepLibrary != nullptr)
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+index 0dec8c8..5bbde87 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+@@ -87,6 +87,17 @@ struct MetalFepParams
+     int   numLambda;
+ };
+ 
++/*! \internal
++ * \brief Shapes of the slots nbnxm_fep_reduce sums; must match FepReduceDims in nbnxm_fep_metal_kernels.metal.
++ */
++struct MetalFepReduceDims
++{
++    int numEntries;
++    int stride;
++    int numEnergySets;
++    int numShiftGroups;
++};
++
+ /*! \internal
+  * \brief Main data structure for Metal nonbonded force calculations.
+  */
+@@ -128,6 +139,14 @@ struct NbnxmGpu
+     DeviceBuffer<float> fShiftSlots;
+     //! Number of pair-list entries \ref energySlots and \ref fShiftSlots have room for
+     int slotsNumEntries = 0;
++    //! Reproducible mode: energies, dV/dlambda and i-force of each free-energy list entry
++    DeviceBuffer<float> fepSlots;
++    //! Reproducible mode: energies and dV/dlambda at each lambda of each free-energy list entry
++    DeviceBuffer<float> fepForeignSlots;
++    //! Number of floats \ref fepSlots has room for
++    int fepSlotsSize = 0;
++    //! Number of floats \ref fepForeignSlots has room for
++    int fepForeignSlotsSize = 0;
+     //! array of atom indices
+     DeviceBuffer<int> atomIndices;
+     //! size of atom indices
