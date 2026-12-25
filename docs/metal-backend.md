@@ -48,7 +48,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 17 | Zero-copy host transfers | `gpu_utils/` | **done**: pinned host memory is wrapped in no-copy Metal buffers, so copies to and from it need no staging buffer or CPU copy; 1.02–1.27× faster, most with update on the CPU (patch `0021`) |
 | 18 | Fewer command buffers | `gpu_utils/` | **done**: clears and copies share a command buffer with the next kernel, and markers commit no empty command buffer; 10.7 command buffers per step instead of 18.8, 1.13–1.30× faster with update on the GPU (patch `0022`) |
 | 19 | Trace tool | `scripts/`, `docs/` | **done**: `scripts/metal-trace.py` summarizes a `GMX_METAL_TRACE` trace (GPU time per kernel, idle time and its cause, command buffers and host waits per step) and compares two (no patch) |
-| 20 | Faster host waits | `gpu_utils/` | **done**: host waits spin on per-command-buffer completion events instead of blocking, so the host resumes 33–41 µs after the GPU finishes instead of 57–74 µs; fusing PME launches was measured first and would gain about 0.2% (patch `0023`) |
+| 20 | Faster host waits | `gpu_utils/` | **done**: host waits spin on per-command-buffer completion events instead of blocking, so the host resumes 33–41 µs after the GPU finishes instead of 57–74 µs; 1.23× faster at 12k atoms with update on the GPU, within noise elsewhere on a loaded CPU; fusing PME launches was measured first and would gain about 0.2% (patch `0023`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1727,8 +1727,25 @@ time from GPU end to host resuming):
 | 12,165 atoms | 57 µs (`host wait`), 70 µs (`host sync`) | 41 µs, 36 µs | 0 |
 | 33,675 atoms | 60 µs, 74 µs | 38 µs, 33 µs | 0 (1 during start-up, a 5 ms wait) |
 
-**Speed.** Being measured: the same binary with `GMX_METAL_SPIN_US=0` and
-without, 10 interleaved pairs of runs. The table will be added here.
+**Speed** (ns/day, the same binary with `GMX_METAL_SPIN_US=0` and without,
+10 interleaved pairs of 2000-step runs, non-bonded and PME on the GPU; M4
+Pro). Another job used about 8 CPU cores throughout, so read the ratio, the
+median over pairs, and how often spinning won:
+
+| System | Update | Blocking | Spinning | Ratio | Faster in |
+|---|---|---|---|---|---|
+| Lysozyme, 3,775 atoms | CPU | 206 | 217 | 1.05× | 7 of 10 |
+| Lysozyme, 3,775 atoms | GPU | 331 | 330 | 0.98× | 5 of 10 |
+| Water, 12,165 atoms | CPU | 141 | 153 | 1.08× | 8 of 10 |
+| Water, 12,165 atoms | GPU | 283 | 372 | 1.23× | 10 of 10 |
+| Water, 33,675 atoms | CPU | 116 | 126 | 1.05× | 6 of 10 |
+| Water, 33,675 atoms | GPU | 214 | 224 | 1.03× | 7 of 10 |
+
+Only the 12,165-atom run with update on the GPU gained clearly. The others
+are within the noise, and the smallest system with update on the GPU did not
+gain at all. With most cores busy, a spinning thread competes with mdrun's
+own OpenMP threads and with the other job, which may cancel the gain;
+that was not measured on its own. On an idle machine the result may differ.
 
 `validate-metal.sh` passes in full, with every `-reprod` case repeating bit
 for bit, both by default and with `GMX_METAL_MULTI_QUEUE=1`. The 104 tests
