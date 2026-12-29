@@ -46,6 +46,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 15 | Faster `-reprod` | `nbnxm/metal/`, `scripts/` | **done**: fixed-point atomics spread over lanes and one i-force addition per threadgroup; the `-reprod` non-bonded step takes 0.89–0.91× the time, up to 1.10× faster end to end (patch `0020`) |
 | 16 | GPU CI on a self-hosted Mac | `.github/`, `scripts/`, `docs/` | **done**: `gpu` workflow and `scripts/ci-gpu.sh` build, test and validate on a real Apple GPU; incremental, 80 s for a one-file change; off until a runner is registered (no patch) |
 | 17 | Zero-copy host transfers | `gpu_utils/` | **done**: pinned host memory is wrapped in no-copy Metal buffers, so copies to and from it need no staging buffer or CPU copy; 1.02–1.27× faster, most with update on the CPU (patch `0021`) |
+| 18 | Fewer command buffers | `gpu_utils/` | **done**: clears and copies share a command buffer with the next kernel, and markers commit no empty command buffer; 10.7 command buffers per step instead of 18.8, 1.13–1.30× faster with update on the GPU (patch `0022`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1519,4 +1520,73 @@ repeats bit for bit, and the 104 tests pass, as does `gpu_utils-test` with
 **Memory.** Each pinned allocation is rounded up to whole 16 KiB pages, so
 a small pinned array (an energy output, say) takes 16 KiB. How much this
 adds in total was not measured.
+
+## Phase 18 details
+
+Every clear, copy and event marker used to be a Metal command buffer of its
+own. With update on the CPU, a step at 12,165 atoms had 18.8 of them, and
+each costs the GPU time to start. In phase 17's trace (1000 steps):
+
+- 3,881 markers. Each was an empty command buffer that only signalled a
+  shared event, and each left the GPU idle for about 19 µs, 52 ms in all,
+  although it had been committed in time.
+- 3,250 clears and 2,103 host-to-device copies. Most come right before the
+  kernel that uses them.
+- When the GPU was idle, a command buffer started about 70 µs after it
+  was committed.
+
+Phase 18 (`gpu_utils/metal_runtime.mm`, patch `0022`) changes two things:
+
+- **Batching.** Clears and asynchronous host-to-device and device-to-device
+  copies are encoded into the stream's open command buffer. The next kernel
+  launch is encoded into it too and commits it, so kernels are never held
+  back. Anything the host or another queue may wait for commits the open
+  command buffer first: markers, stream synchronization, device-to-host
+  copies, synchronous copies, and operations with a timing event.
+- **Markers without a command buffer.** All streams of a rank share one
+  queue (phases 5 and 14), where a GPU wait between streams is not needed.
+  A marker now records the last command buffer committed, and the host waits
+  for that. Only a wait from another queue (another rank's) signals the
+  shared event, when it is enqueued. With `GMX_METAL_MULTI_QUEUE` markers
+  keep their own signalling command buffer.
+
+`GMX_METAL_NO_BATCHING=1` turns both off. A `DeviceEvent` now tracks
+whether it is marked on its own, since a marker may have no command buffer.
+
+**Command buffers** per step at 12,165 atoms, update on the CPU: 18.8 before,
+10.7 after. No marker command buffers are left, and 23 clears in 1000 steps
+still ran alone. One coordinate copy per step now shares a command buffer
+with `nbnxm_x_to_xq`. The other is batched with three clears, but a marker
+commits that command buffer before the PME kernel that follows, so the two
+stay apart. The force copy to the host still runs on its own (1,168 in 1000
+steps), because nothing that it could join is waiting when it is enqueued.
+
+**Speed** (ns/day, the same binary with `GMX_METAL_NO_BATCHING=1` and
+without, 10 interleaved pairs of 2000-step runs, non-bonded and PME on the
+GPU; M4 Pro). As in phase 17, another job used 1–8 CPU cores and runs varied
+up to 2×, so read the ratio, the median over pairs, and how often the new
+path won:
+
+| System | Update | Off | On | Ratio | Faster in |
+|---|---|---|---|---|---|
+| Lysozyme, 3,775 atoms | CPU | 213 | 227 | 1.10× | 8 of 10 |
+| Lysozyme, 3,775 atoms | GPU | 361 | 458 | 1.23× | 10 of 10 |
+| Water, 12,165 atoms | CPU | 160 | 179 | 1.06× | 6 of 10 |
+| Water, 12,165 atoms | GPU | 301 | 412 | 1.30× | 10 of 10 |
+| Water, 33,675 atoms | CPU | 125 | 134 | 1.01× | 6 of 10 |
+| Water, 33,675 atoms | GPU | 203 | 234 | 1.13× | 10 of 10 |
+
+With update on the GPU the step is a chain of GPU work with few host waits,
+so each command buffer and marker removed is time the GPU no longer spends
+idle. With update on the CPU the GPU waits for the CPU every step, and the
+gain is within the noise except at the smallest size.
+
+`validate-metal.sh` passes in full, with every `-reprod` case repeating bit
+for bit, both by default and with `GMX_METAL_MULTI_QUEUE=1`. The 104 tests
+pass, and `gpu_utils-test` passes with `GMX_METAL_MULTI_QUEUE=1`.
+
+**Limits.** The roughly 70 µs from commit to start when the GPU is idle
+is unchanged: batching cannot help the first command buffer after a host
+wait. Each kernel launch is still its own command buffer; merging launches
+would hold kernels back until a later point, which this phase avoids.
 
