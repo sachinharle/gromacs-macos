@@ -39,6 +39,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 10 | Reproducible non-bonded kernels | `nbnxm/`, `mdrun/`, `taskassignment/`, `scripts/` | **done**: `mdrun -reprod -nb gpu` gives bitwise-identical runs, 1.8–2.6× faster than `-reprod` with non-bonded on the CPU (patch `0015`) |
 | 11 | Reproducible PME | `ewald/`, `mdrun/`, `scripts/` | **done**: `-reprod` can run PME on the GPU too, 1.5–1.6× faster than phase 10's `-reprod` at 97k–102k atoms (patch `0016`) |
 | 12 | Reproducible bonded interactions and update | `listed_forces/`, `mdlib/`, `gpu_utils/`, `scripts/` | **done**: `-reprod` can run everything but free-energy pairs on the GPU, at 0.82–0.87× the float speed (patch `0017`) |
+| 13 | Reproducible free-energy kernels | `nbnxm/metal/`, `mdrun/`, `scripts/` | **done**: `-nbfe gpu -reprod` works, so every Metal GPU kernel has a reproducible mode (patch `0018`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1036,7 +1037,7 @@ Phase 12 finishes the reproducible mode of phases 10 and 11. The bonded
 kernel and the update kernels (leap-frog, LINCS, SETTLE) get order-independent
 sums, so `-reprod` can now run every Metal GPU task but one on the GPU. The
 exception is the free-energy non-bonded kernels: `-nbfe gpu -reprod` is an
-error, and perturbed pairs run on the CPU. With `-nb gpu -reprod`, the other
+error, and perturbed pairs run on the CPU. (Phase 13 lifts this.) With `-nb gpu -reprod`, the other
 tasks follow mdrun's usual defaults, so PME, bonded interactions and the
 update go to the GPU when the system allows it.
 
@@ -1140,3 +1141,99 @@ not match other GPUs or the CPU bit for bit. With domain decomposition
 against the non-bonded conversion is then still fixed by the single queue, but
 multi-rank runs have not been tested for reproducibility. Free-energy
 perturbed pairs stay on the CPU.
+
+## Phase 13 details
+
+Phase 13 gives the free-energy non-bonded kernels of phase 7 a reproducible
+mode, the last Metal GPU kernels without one (patch `0018`). `-nbfe gpu
+-reprod` is no longer an error. As before, `-nbfe auto` keeps perturbed
+pairs on the CPU, as upstream does, with or without `-reprod`.
+
+**How it works.** `nbnxm_fep_kernel` runs one 32-wide SIMD-group per
+perturbed i-atom. Each lane adds the force of its pair to the j-atom with
+float atomics, and lane 0 adds the summed i-atom force, the shift force, the
+energies and dV/dλ. With `-reprod`, a function constant switches this:
+
+- **Forces** go into the non-bonded kernel's fixed-point force buffer
+  (phase 10: two int32 words per component, in units of 1 and 2⁻¹⁶
+  kJ/mol/nm, summed with integer atomics). `nbnxm_fixed_to_f` then adds them
+  to the float forces and zeroes the buffer.
+- **Energies, dV/dλ and the i-atom force** go to a slot per list entry,
+  seven floats, written by lane 0 only. `nbnxm_fep_reduce` sums the slots in
+  a fixed order, one threadgroup per output value. The shift force of each
+  shift vector is the sum of the i-atom forces of the entries with that
+  shift.
+- **Foreign λ.** `nbnxm_fep_foreign_kernel` writes four values per λ to its
+  own slot per entry, and the same reduction sums them.
+
+The free-energy kernels run after the non-bonded kernel in the same stream.
+They queue the kernel, the force conversion and the reductions as one
+command buffer. So the free-energy forces and energies always land on top of
+the non-bonded ones in the same order. The default kernels are unchanged,
+because the function constant compiles the new paths out.
+
+**Reproducibility.** The test system is phase 7's: 64 copies of the
+"relative" test system, an asparagine with perturbed charges and LJ types in
+water, 11,328 atoms. It uses soft-core, foreign λ and a triclinic box. For
+300 steps with `-nb gpu -nbfe gpu`, three `-reprod` runs gave identical
+energy files and final coordinates, with PME on the GPU and with reaction
+field. Three float runs gave three different results each time.
+
+**Validation.** `scripts/validate-metal.sh` has a new last section that
+builds this system from the test data in the submodule. For PME (on the GPU)
+and reaction field, it compares step 0 of `-nbfe gpu -reprod` with
+`-nbfe cpu`: forces, LJ and Coulomb energies, dV/dλ and the foreign-λ energy
+differences. It then requires two 20-step runs to repeat byte for byte. Both
+pass:
+
+| Case | LJ, Coulomb (relative) | dV/dλ (relative) | Foreign ΔH (relative to max) | RMS relative force | Identical |
+|---|---|---|---|---|---|
+| PME | 5.0×10⁻⁶ | 3.7×10⁻⁶ | 3.2×10⁻⁶ | 4.6×10⁻⁷ | yes |
+| Reaction field | 5.0×10⁻⁶ | 1.2×10⁻⁶ | 7.1×10⁻⁷ | 4.1×10⁻⁷ | yes |
+
+These are at the six digits the energy file prints. The float GPU kernel
+gives the same figures. The whole script and the 104 tests pass.
+
+**The virial, again.** The script does not compare the virial with the CPU.
+On this system, both GPU free-energy kernels, float and `-reprod`, agree
+with each other to 0.13 kJ/mol. But they differ from upstream's CPU
+free-energy code in Vir-YY: by 291 kJ/mol (3%) with reaction field, and by
+17 kJ/mol with PME. Running the non-bonded kernel on the CPU too
+(`-nb cpu`) gives the CPU value, but that runs the same CPU free-energy
+code, so it decides nothing. Phase 7 settled this on the small test boxes,
+and the same check was repeated here on the large one. The check uses a copy
+with flexible water and no constraints, so that the virial is the force
+virial alone. It reruns the coordinates with y and the box scaled by
+1 ± ε, which gives Ξ_yy = ½ dE/dε:
+
+| Reaction field | Vir-YY (kJ/mol) |
+|---|---|
+| Finite difference, ε = 0.001 and 0.002 | −56,550 (both) |
+| GPU, float and `-reprod` | −56,547.6 |
+| CPU free-energy code (`-nbfe cpu` or `-nb cpu`) | −56,677.6 |
+
+The energy file prints six digits, so the finite difference is good to about
+25 kJ/mol. The GPU value is within that; the CPU value is 128 kJ/mol off. So,
+as in phase 7, the GPU kernel is right, and upstream's CPU free-energy path
+has the error. With PME, the difference is below what the finite difference
+resolves.
+
+**Speed** (ns/day; median of 3 runs of 2000 steps, energies every 100 steps,
+`-ntomp 6`, `-notunepme`; M4 Pro; update on the CPU, which upstream requires
+for perturbed constraints):
+
+| Setup | Float, `-nbfe gpu` | `-reprod`, `-nbfe cpu` | `-reprod`, `-nbfe gpu` |
+|---|---|---|---|
+| Reaction field | 126.7 | 86.9 (0.69×) | 123.7 (0.98×) |
+| PME on the GPU | 71.6 | 64.2 (0.90×) | 60.4 (0.84×) |
+
+With reaction field, the free-energy pairs on the CPU were the critical path.
+On the GPU, `-reprod` runs 1.42× faster than before, at 2% below the float
+kernel. With PME, the GPU is the critical path, as phase 7 found: the 104³
+grid costs more than the free-energy pairs. So moving them to the GPU only
+adds GPU time, 6% here. This is why `-nbfe auto` keeps them on the CPU.
+
+**Limits.** As in phase 12: results repeat on the same machine, binary and
+settings; they do not match other GPUs or the CPU bit for bit; multi-rank runs
+are untested. The kernels' own limits from phase 7 stay: no LJ-PME, Beutler
+soft-core only, no changing λ (`delta-lambda`).
