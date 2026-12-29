@@ -8,7 +8,9 @@
 # compares LJ and Coulomb energies frame by frame, plus the pressure of a step-0
 # run (which checks forces through the virial). For the flavours with PME
 # electrostatics it then runs PME on the GPU too, and compares the reciprocal
-# energy, the pressure and every atom's force with the CPU. Then it checks bonded
+# energy, the pressure and every atom's force with the CPU. With -reprod (non-bonded
+# interactions on the GPU, summed in fixed point) it compares the same with the CPU
+# and checks that two identical runs give identical bytes. Then it checks bonded
 # interactions on the GPU (-bonded gpu vs -bonded cpu, on solvated lysozyme with
 # three force fields: every bonded type the GPU does) and the GPU update (-update gpu
 # vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling). The reference runs use the CPU
@@ -170,6 +172,36 @@ for entry in "${FLAVOURS[@]}"; do
   ok=$(awk -v a="$drecip" -v f="$df" -v p="$dp" -v et="$ETOL" -v ft="$FTOL" -v pt="$PTOL" 'BEGIN { print (a <= et && f <= ft && p <= pt) ? "ok" : "FAIL" }')
   [[ "$ok" == ok ]] || FAIL=1
   printf '%-17s %12s %14s %14s  %s\n' "$name" "$drecip" "$df" "$dp" "$ok"
+done
+
+# --- reproducible mode (-reprod): order-independent non-bonded sums on the GPU -------
+# Same comparisons with the CPU as above; then the rerun is repeated, and both runs
+# must write identical energy files, and two step-0 runs identical forces.
+echo
+printf '%-17s %12s %14s %14s %10s %10s  %s\n' "-reprod" "rel dLJ" "rel dCoul" "rms rel dF" "dP (bar)" identical result
+for entry in "${FLAVOURS[@]}"; do
+  IFS='|' read -r name top lines <<< "$entry"
+  for r in 1 2; do
+    run "$name-rr$r.log" M mdrun -s "$name.tpr" -rerun traj.trr -deffnm "$name-rr$r" -nb gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+    run "$name-pr$r.log" M mdrun -s "$name-s0.tpr" -deffnm "$name-pr$r" -nb gpu -reprod -ntmpi 1 -ntomp "$THREADS"
+  done
+  grep -q "1 GPU selected" "$name-rr1.log" || { echo "$name: the -reprod run did not use the GPU" >&2; exit 1; }
+  energies "$name-rr1.edr" "$name-rr1.xvg"; pressure "$name-pr1.edr" "$name-pr1.xvg"
+  forces "$name-pc.trr" "$name-pc-f.txt"; forces "$name-pr1.trr" "$name-pr1-f.txt"; forces "$name-pr2.trr" "$name-pr2-f.txt"
+  read -r dlj dc < <(paste "$name-rc.xvg" "$name-rr1.xvg" | awk '
+      function abs(v) { return v < 0 ? -v : v }
+      { a = abs($2-$5)/abs($2); b = abs($3-$6)/abs($3); if (a > mlj) mlj = a; if (b > mc) mc = b }
+      END { printf "%.2e %.2e\n", mlj, mc }')
+  df=$(paste "$name-pc-f.txt" "$name-pr1-f.txt" | awk '
+      { for (i = 1; i <= 3; i++) { d = $i - $(i+3); num += d*d; den += $i*$i } }
+      END { if (NR == 0 || den == 0) print "nan"; else printf "%.2e\n", sqrt(num/den) }')
+  dp=$(maxpdiff "$name-pc.xvg" "$name-pr1.xvg")
+  same=no
+  cmp -s "$name-rr1.edr" "$name-rr2.edr" && cmp -s "$name-pr1-f.txt" "$name-pr2-f.txt" && [[ -s "$name-pr1-f.txt" ]] && same=yes
+  ok=$(awk -v a="$dlj" -v b="$dc" -v f="$df" -v p="$dp" -v s="$same" -v et="$ETOL" -v ft="$FTOL" -v pt="$PTOL" \
+           'BEGIN { print (a <= et && b <= et && f <= ft && p <= pt && s == "yes") ? "ok" : "FAIL" }')
+  [[ "$ok" == ok ]] || FAIL=1
+  printf '%-17s %12s %14s %14s %10s %10s  %s\n' "$name" "$dlj" "$dc" "$df" "$dp" "$same" "$ok"
 done
 
 # --- bonded interactions on the GPU: solvated lysozyme, three force fields ---------
