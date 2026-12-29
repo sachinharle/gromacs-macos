@@ -40,6 +40,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 11 | Reproducible PME | `ewald/`, `mdrun/`, `scripts/` | **done**: `-reprod` can run PME on the GPU too, 1.5–1.6× faster than phase 10's `-reprod` at 97k–102k atoms (patch `0016`) |
 | 12 | Reproducible bonded interactions and update | `listed_forces/`, `mdlib/`, `gpu_utils/`, `scripts/` | **done**: `-reprod` can run everything but free-energy pairs on the GPU, at 0.82–0.87× the float speed (patch `0017`) |
 | 13 | Reproducible free-energy kernels | `nbnxm/metal/`, `mdrun/`, `scripts/` | **done**: `-nbfe gpu -reprod` works, so every Metal GPU kernel has a reproducible mode (patch `0018`) |
+| 14 | Several thread-MPI ranks | `gpu_utils/`, `scripts/` | **done**: domain decomposition and a separate PME rank validated, also under `-reprod`; one command queue per rank, up to 1.36× faster with a PME rank (patch `0019`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -950,7 +951,8 @@ of that, so `-reprod -nb gpu` costs 1–7% here. It runs 1.8–2.6× faster than
 thread count. Fixed point is not used to make results match other GPUs or
 the CPU, which sum in other orders. A run with more than one rank
 (`-ntmpi` > 1) also adds the non-local forces in fixed point, but that
-case has not been tested for reproducibility.
+case has not been tested for reproducibility. (Phase 14 tested it: such runs
+repeat byte for byte.)
 
 ## Phase 11 details
 
@@ -1139,7 +1141,7 @@ the CPU no longer hides it.
 not match other GPUs or the CPU bit for bit. With domain decomposition
 (`-ntmpi` > 1), the bonded kernel runs in the non-local stream. Its order
 against the non-bonded conversion is then still fixed by the single queue, but
-multi-rank runs have not been tested for reproducibility. Free-energy
+multi-rank runs have not been tested for reproducibility (phase 14 did). Free-energy
 perturbed pairs stay on the CPU.
 
 ## Phase 13 details
@@ -1237,3 +1239,89 @@ adds GPU time, 6% here. This is why `-nbfe auto` keeps them on the CPU.
 settings; they do not match other GPUs or the CPU bit for bit; multi-rank runs
 are untested. The kernels' own limits from phase 7 stay: no LJ-PME, Beutler
 soft-core only, no changing λ (`delta-lambda`).
+
+## Phase 14 details
+
+Phase 14 checks runs with more than one thread-MPI rank (`-ntmpi` > 1) on
+the Metal backend, and fixes the one problem found (patch `0019`). Apple
+Silicon Macs have one GPU, so every rank shares it.
+
+**What already worked.** The ranks exchange halo coordinates, forces and
+PME data through host memory. The Metal build compiles upstream's stubs for
+GPU-direct halo exchange and PME–PP communication, so mdrun picks the
+staged paths. All layouts tried ran and took the expected GPU paths:
+
+- domain decomposition into 2 or 4 PP domains, with PME on the CPU;
+- one PP rank with a separate PME rank on the GPU;
+- 2 or 4 PP domains with a separate PME rank on the GPU;
+- the update and constraints on the GPU in each of these, and bonded
+  interactions on the GPU with domain decomposition.
+
+mdrun's default on this build is one rank (`Using 1 MPI thread`).
+
+**Correctness.** Two systems: the lysozyme fragment of the validation script
+(3,775 atoms, dodecahedral box, LINCS) and a 7 nm water box (33,675 atoms,
+SETTLE). Both used V-rescale and C-rescale coupling.
+
+- **Step 0**, against one rank with everything on the CPU: the RMS relative
+  force difference is at most 3.8×10⁻⁶ in every layout, and the pressure is
+  within 0.04 bar. One GPU rank gives the same figures.
+- **20 steps** with the update on the GPU, against one rank with
+  `-update cpu`: positions within 1.2×10⁻⁵ nm and velocities within 7×10⁻⁵
+  (RMS, relative), the same as one GPU rank. Domain decomposition can write
+  a molecule in another periodic image, so positions are compared by
+  minimum image.
+- **`-reprod`, 300 steps, three runs each**, in five layouts on water and
+  four on lysozyme (all on the GPU): identical energy files and final
+  coordinates every time. The atoms move between domains during these runs,
+  so redistribution is covered. Three float runs of the same layouts all
+  differed.
+
+`scripts/validate-metal.sh` has a new section that runs the update systems
+in three layouts: two PP domains; a PP rank with a PME rank; and two PP
+domains with a PME rank. It compares 20 steps with the single-rank CPU update
+and requires `-reprod` runs to repeat byte for byte. All six rows pass, and
+so does the rest of the script. The 104 tests pass.
+
+**The problem: one queue for all ranks.** Phase 5 gave all of GROMACS'
+device streams one Metal command queue, because waits between queues leave
+the GPU idle. But the queue was global to the process, and thread-MPI ranks
+are threads of one process. So every rank's work went into one queue, in the
+order the ranks happened to submit it. With a separate PME rank, the GPU
+could not run PME's FFTs next to the PP rank's non-bonded kernel, and each
+rank's GPU work waited behind the other's. At 98k atoms with one PP and one
+PME rank, the cycle accounting showed it: 32% of the time in "Wait PME GPU
+gather" (the PME rank waiting for its own GPU work) and 24% in "Wait GPU NB
+local" (the PP rank waiting for its non-bonded kernel).
+
+**The fix.** The shared queue is now one per thread, that is one per rank.
+Each rank creates all its streams on its own thread: a trace showed one
+queue for one rank, and three for three ranks. The ranks share no device
+buffers, so they need no ordering between them. Within a rank nothing
+changes, so the in-order execution that `-reprod` relies on still holds.
+The `-reprod` runs above give the same bytes before and after the change.
+One-rank runs run the same code as before.
+
+**Speed** (98,319 waters, ns/day, median of 13 interleaved runs of 2000
+steps; M4 Pro). Another job used about six CPU cores throughout, so single
+runs varied by up to ±20%. The ratios come from runs paired one after the
+other, and the last column counts the pairs in which per-rank queues won:
+
+| Layout | One queue | One queue per rank | Change | Faster in |
+|---|---|---|---|---|
+| 1 rank (6 threads) | 79.4 | 80.4 | — | 8 of 13 |
+| PP rank + PME rank | 35.5 | 41.4 | 1.16× | 11 of 13 |
+| 2 PP domains + PME rank | 30.6 | 41.7 | 1.36× | 12 of 13 |
+| 2 PP domains, PME on the CPU | 38.9 | 31.4 | — | 7 of 13 |
+
+The last row is within the noise: per-rank queues won 7 of 13 pairs.
+
+**Use one rank.** Even with the fix, every multi-rank layout runs at about
+half the speed of one rank on one GPU. Each extra rank splits the CPU
+threads and adds host-memory copies, launches and waits ("Launch PP GPU
+ops." takes 16–31% of a step), and there is no second GPU to gain from. A
+GPU-direct halo exchange and PME–PP path would remove the copies but not the
+rest. It would not make multi-rank runs faster than one rank, so it is not
+done here. Multi-rank runs are correct, and reproducible with `-reprod`. They
+are useful where a rank layout is needed for other reasons, for example to
+match a run made elsewhere.

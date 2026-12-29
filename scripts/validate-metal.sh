@@ -17,6 +17,8 @@
 # vs -update cpu, 20 steps with SETTLE, LINCS and T- and P-coupling), each also with
 # -reprod, which must repeat byte for byte. Last, free-energy perturbed pairs with
 # -nbfe gpu -reprod vs -nbfe cpu (PME and reaction field), which must repeat too.
+# Before that, the update systems in three thread-MPI rank layouts (domain
+# decomposition, a separate PME rank), each also with -reprod.
 # The reference runs use the CPU
 # build (./install, from scripts/build.sh) if present, else the Metal build
 # itself with -nb cpu, which runs the same CPU SIMD kernels.
@@ -361,6 +363,57 @@ for entry in "${UPDATES[@]}"; do
   ok=$(awk -v x="$dx" -v v="$dv" -v xt="$XTOL" -v vt="$VTOL" -v s="$same" 'BEGIN { print (x != "nan" && x <= xt && v <= vt && s == "yes") ? "ok" : "FAIL" }')
   [[ "$ok" == ok ]] || FAIL=1
   printf '%-17s %12s %14s %14s  %s\n' "  -reprod" "$dx" "$dv" "$dp" "$ok (identical $same)"
+done
+# --- several thread-MPI ranks: domain decomposition and a separate PME rank ---------
+# The update systems again, in three rank layouts, all on the one GPU: two PP domains
+# (PME on the CPU), one PP rank and a PME rank on the GPU, and two PP domains with a
+# PME rank. 20 steps are compared with the single-rank -update cpu run, and -reprod
+# runs of each layout must repeat byte for byte. Domain decomposition may write
+# molecules in another periodic image, so positions are compared by minimum image.
+lastbox() {  # the 9 box components of the last frame of a .trr
+  C dump -f "$1" 2>/dev/null | awk '/^ *box \(3x3\):/ { n = 0; next }
+      /^ *box\[/ { sub(/.*=\{/, ""); gsub(/[{},]/, " "); b[n++] = $1 " " $2 " " $3 } END { print b[0], b[1], b[2] }'; }
+compareframes() {  # ref.txt test.txt "box" -> "max dx (minimum image)" "rms dv/rms v"
+  paste "$1" "$2" | awk -v box="$3" '
+      BEGIN { split(box, b, " "); for (k = 0; k < 3; k++) for (j = 0; j < 3; j++) B[k, j] = b[3*k + j + 1] }
+      function rnd(v) { return v < 0 ? -int(-v + 0.5) : int(v + 0.5) }
+      { for (i = 1; i <= 3; i++) t[i-1] = $i - $(i+6)
+        for (k = 2; k >= 0; k--) { s = rnd(t[k] / B[k, k]); for (j = 0; j < 3; j++) t[j] -= s * B[k, j] }
+        d = sqrt(t[0]^2 + t[1]^2 + t[2]^2); if (d > mx) mx = d
+        for (i = 4; i <= 6; i++) { num += ($i - $(i+6))^2; den += $i^2 } }
+      END { if (NR == 0 || den == 0) print "nan nan"; else printf "%.2e %.2e\n", mx, sqrt(num/den) }'; }
+LAYOUTS=(
+  "2 domains|2|0|-pme cpu"
+  "PP + PME rank|2|1|-pme gpu"
+  "2 dom. + PME rank|3|1|-pme gpu"
+)
+echo
+printf '%-24s %12s %14s %10s  %s\n' "several ranks" "max dx (nm)" "rms dv/rms v" "dP (bar)" result
+for name in water-settle lyso-lincs; do
+  box=$(lastbox "$name-cpu.trr")
+  for layout in "${LAYOUTS[@]}"; do
+    IFS='|' read -r label nr npme pmeflag <<< "$layout"
+    tag="$name-r$nr-$npme"
+    nt=$(( THREADS / nr )); (( nt >= 1 )) || nt=1
+    run "$tag.out" M mdrun -s "$name.tpr" -deffnm "$tag" -nb gpu $pmeflag -update gpu -notunepme -ntmpi "$nr" -npme "$npme" -ntomp "$nt"
+    for r in 1 2; do
+      run "$tag-reprod$r.out" M mdrun -s "$name.tpr" -deffnm "$tag-reprod$r" -nb gpu $pmeflag -update gpu -reprod -notunepme -ntmpi "$nr" -npme "$npme" -ntomp "$nt"
+    done
+    grep -q "update and constrain coordinates on the GPU" "$tag.log" || { echo "$tag: the update did not run on the GPU" >&2; exit 1; }
+    grep -q "separate PME ranks $npme" "$tag.log" || { echo "$tag: not the requested rank layout" >&2; exit 1; }
+    lastframe "$tag.trr" > "$tag.txt"
+    read -r dx dv < <(compareframes "$name-cpu.txt" "$tag.txt" "$box")
+    pressure "$tag.edr" "$tag-p.xvg"
+    dp=$(maxpdiff "$name-cpu-p.xvg" "$tag-p.xvg")
+    lastframe "$tag-reprod1.trr" > "$tag-reprod1.txt"; lastframe "$tag-reprod2.trr" > "$tag-reprod2.txt"
+    read -r rdx rdv < <(compareframes "$name-cpu.txt" "$tag-reprod1.txt" "$box")
+    same=no
+    cmp -s "$tag-reprod1.edr" "$tag-reprod2.edr" && cmp -s "$tag-reprod1.txt" "$tag-reprod2.txt" && [[ -s "$tag-reprod1.txt" ]] && same=yes
+    ok=$(awk -v x="$dx" -v v="$dv" -v rx="$rdx" -v rv="$rdv" -v xt="$XTOL" -v vt="$VTOL" -v s="$same" \
+      'BEGIN { print (x != "nan" && x <= xt && v <= vt && rx != "nan" && rx <= xt && rv <= vt && s == "yes") ? "ok" : "FAIL" }')
+    [[ "$ok" == ok ]] || FAIL=1
+    printf '%-24s %12s %14s %10s  %s\n' "${name%%-*} $label" "$dx" "$dv" "$dp" "$ok (-reprod identical $same)"
+  done
 done
 # --- free-energy pairs on the GPU with -reprod: 64 copies of the "relative" test ----
 # system (an asparagine with perturbed charges and LJ types, in water; soft-core,
