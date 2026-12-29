@@ -32,6 +32,7 @@ scripts/bench.sh              # synthetic nonbonded benchmark
 | `--metal` | the Metal GPU backend (installs to `./install-metal`) |
 | `--opencl` | GROMACS' OpenCL GPU path; experimental, Apple has deprecated OpenCL |
 | `--tests` | build and run GROMACS' fast unit tests |
+| `--src DIR`, `--build-dir DIR` | another GROMACS source tree and build directory |
 
 Requirements: macOS on Apple Silicon, Xcode command line tools, Homebrew.
 
@@ -44,7 +45,12 @@ scripts/bootstrap.sh          # applies patches/ onto gromacs/
 scripts/build.sh --metal      # GMX_GPU=Metal, installs to ./install-metal
 install-metal/bin/gmx mdrun -s topol.tpr -nb gpu -pme gpu -update gpu
 scripts/validate-metal.sh     # every GPU kernel flavour vs the CPU
+scripts/ci-gpu.sh             # the whole GPU CI pass: patch, build, all tests, validation
 ```
+
+Hosted CI has no usable GPU. To run the GPU checks on every pull request,
+register a Mac as a self-hosted runner: see
+[docs/ci-self-hosted.md](docs/ci-self-hosted.md).
 
 The validation script compares each non-bonded flavour inside `mdrun`:
 Ewald, RF, cut-off, twin cut-off, force switch, potential switch, LJ-PME,

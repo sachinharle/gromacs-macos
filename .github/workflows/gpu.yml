@@ -1,0 +1,59 @@
+name: gpu
+
+# The Metal backend's checks on a real Apple GPU, on a self-hosted runner (a Mac
+# you register; see docs/ci-self-hosted.md). Hosted macOS runners have only a
+# paravirtual GPU, which the backend rejects, so this is the only CI that runs
+# the GPU code.
+#
+# Off until the repository variable METAL_GPU_RUNNER is "true" (Settings →
+# Secrets and variables → Actions → Variables): a job for a runner that does
+# not exist would wait in the queue on every pull request.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: gpu-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  metal-gpu:
+    name: Metal GPU (self-hosted)
+    # Never run code from a fork on the self-hosted machine.
+    if: >-
+      vars.METAL_GPU_RUNNER == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, ARM64, metal-gpu]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Build and test on the GPU
+        run: scripts/ci-gpu.sh
+        env:
+          # Kept between runs (next to the checkout, which actions/checkout
+          # cleans), so builds are incremental. (The runner context is not
+          # available in job-level env, so it is set here.)
+          GMX_CI_ROOT: ${{ runner.workspace }}/ci-cache
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-gpu-logs
+          path: |
+            ${{ runner.workspace }}/ci-cache/*.log
+            ${{ runner.workspace }}/ci-cache/validate/**/*.out
+            ${{ runner.workspace }}/ci-cache/validate/**/*.log
+          retention-days: 14
+          if-no-files-found: ignore

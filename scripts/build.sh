@@ -2,9 +2,12 @@
 # Configure, build and install GROMACS for macOS / Apple Silicon.
 #
 #   scripts/build.sh [--prefix DIR] [--jobs N] [--double] [--mpi] [--metal] [--opencl] [--tests]
+#                    [--src DIR] [--build-dir DIR]
 #
 # --metal builds the gromacs-macos Metal GPU backend (non-bonded, PME, update and bonded on the GPU).
 # --tests also builds the unit tests and runs the quick ones (GTest, not Slow or Integration).
+# --src and --build-dir use another GROMACS source tree (default: the gromacs/ submodule)
+# and build directory (default: build/gromacs-<variant>), as scripts/ci-gpu.sh does.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -13,6 +16,8 @@ JOBS="$(sysctl -n hw.ncpu)"
 VARIANT="mixed"
 EXTRA=()
 RUN_TESTS=0
+SRC=""
+BUILD=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,13 +28,16 @@ while [[ $# -gt 0 ]]; do
                       -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx); VARIANT="$VARIANT-mpi"; shift ;;
     --metal)  EXTRA+=(-DGMX_GPU=Metal -DGMX_GPU_FFT_LIBRARY=none); VARIANT="$VARIANT-metal"; shift ;;  # gromacs-macos Metal backend
     --opencl) EXTRA+=(-DGMX_GPU=OpenCL); VARIANT="$VARIANT-opencl"; shift ;;  # upstream, deprecated
+    --src)    SRC="$2"; shift 2 ;;
+    --build-dir) BUILD="$2"; shift 2 ;;
     --tests)  RUN_TESTS=1; EXTRA+=(-DGMX_BUILD_UNITTESTS=ON -DBUILD_TESTING=ON); shift ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
-[[ -f "$ROOT/gromacs/CMakeLists.txt" ]] || { echo "Run scripts/bootstrap.sh first." >&2; exit 1; }
+SRC="${SRC:-$ROOT/gromacs}"
+[[ -f "$SRC/CMakeLists.txt" ]] || { echo "No GROMACS source in $SRC: run scripts/bootstrap.sh first." >&2; exit 1; }
 
 # Each variant installs into its own prefix unless --prefix is given:
 # install/ for the default CPU build, install-<variant>/ otherwise (e.g. install-metal/).
@@ -40,10 +48,10 @@ fi
 
 BREW="$(brew --prefix)"
 OMP="$(brew --prefix libomp)"
-BUILD="$ROOT/build/gromacs-$VARIANT"
+BUILD="${BUILD:-$ROOT/build/gromacs-$VARIANT}"
 
 # Apple clang supports OpenMP only through -Xpreprocessor plus Homebrew's libomp.
-cmake -G Ninja -S "$ROOT/gromacs" -B "$BUILD" \
+cmake -G Ninja -S "$SRC" -B "$BUILD" \
   -C "$ROOT/cmake/macos-arm64.cmake" \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_PREFIX_PATH="$BREW" \
