@@ -48,6 +48,14 @@ scripts/validate-metal.sh     # every GPU kernel flavour vs the CPU
 scripts/ci-gpu.sh             # the whole GPU CI pass: patch, build, all tests, validation
 ```
 
+To see where the GPU time goes, trace a run and summarize it, or compare two:
+
+```bash
+GMX_METAL_TRACE=run.tsv install-metal/bin/gmx mdrun -s topol.tpr -nb gpu -pme gpu
+scripts/metal-trace.py summary run.tsv           # GPU time per kernel, idle time, host waits
+scripts/metal-trace.py compare before.tsv run.tsv
+```
+
 Hosted CI has no usable GPU. To run the GPU checks on every pull request,
 register a Mac as a self-hosted runner: see
 [docs/ci-self-hosted.md](docs/ci-self-hosted.md).

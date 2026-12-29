@@ -47,6 +47,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 16 | GPU CI on a self-hosted Mac | `.github/`, `scripts/`, `docs/` | **done**: `gpu` workflow and `scripts/ci-gpu.sh` build, test and validate on a real Apple GPU; incremental, 80 s for a one-file change; off until a runner is registered (no patch) |
 | 17 | Zero-copy host transfers | `gpu_utils/` | **done**: pinned host memory is wrapped in no-copy Metal buffers, so copies to and from it need no staging buffer or CPU copy; 1.02–1.27× faster, most with update on the CPU (patch `0021`) |
 | 18 | Fewer command buffers | `gpu_utils/` | **done**: clears and copies share a command buffer with the next kernel, and markers commit no empty command buffer; 10.7 command buffers per step instead of 18.8, 1.13–1.30× faster with update on the GPU (patch `0022`) |
+| 19 | Trace tool | `scripts/`, `docs/` | **done**: `scripts/metal-trace.py` summarizes a `GMX_METAL_TRACE` trace (GPU time per kernel, idle time and its cause, command buffers and host waits per step) and compares two (no patch) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1589,4 +1590,64 @@ pass, and `gpu_utils-test` passes with `GMX_METAL_MULTI_QUEUE=1`.
 is unchanged: batching cannot help the first command buffer after a host
 wait. Each kernel launch is still its own command buffer; merging launches
 would hold kernels back until a later point, which this phase avoids.
+
+## Phase 19 details
+
+`GMX_METAL_TRACE=<file>` (phase 5) records every command buffer and host
+wait. Phases 5, 9, 15, 17 and 18 each read their traces with throwaway
+scripts. Phase 19 adds one kept in the repository, `scripts/metal-trace.py`
+(Python standard library only). It changes no GROMACS code, so there is no
+new patch.
+
+```bash
+GMX_METAL_TRACE=run.tsv gmx mdrun -s topol.tpr -nb gpu -pme gpu
+scripts/metal-trace.py summary run.tsv [--skip 0.1] [--steps N] [--top 15]
+scripts/metal-trace.py compare before.tsv after.tsv
+```
+
+`summary` prints:
+
+- The number of command buffers, and how many per step. Steps are counted
+  as non-bonded kernel launches unless `--steps` is given.
+- The span, the GPU busy time (the union of the command buffers' GPU
+  intervals) and the idle percentage, in all and per step.
+- GPU time per label: count, total, mean, median and share. Byte counts are
+  dropped and repeats counted, so a phase-18 batch reads
+  `clear×3+copy H2D pinned`. Command buffers can overlap on the GPU, so the
+  share is each label's part of the summed GPU time, not of the busy time.
+- GPU idle time before each label, split two ways. **GPU-side** gaps come
+  before a command buffer that was committed before the GPU got to it: the
+  cost of starting a command buffer, which phase 18 cut. **Late** gaps come
+  before one committed after the GPU went idle; the tool counts the time
+  from commit to start, the launch latency that is left.
+- Host waits by kind: how many, the total time waited, and the mean time
+  from the end of the GPU work to the host resuming.
+
+The first 10% of command buffers are skipped as warm-up (`--skip`).
+
+`compare` prints two traces' span, busy and idle time and command buffers per
+step, and each label's GPU time and count per step, side by side.
+
+**An example of what it shows.** Comparing the two 12,165-atom traces of
+phase 18 (phase 17 build, then phase 18 build; update on the CPU):
+
+| Per step | Phase 17 | Phase 18 | Ratio |
+|---|---|---|---|
+| Span | 1229 µs | 796 µs | 0.65× |
+| GPU busy | 839 µs | 579 µs | 0.69× |
+| GPU idle | 390 µs | 218 µs | 0.56× |
+| Command buffers | 18.8 | 10.7 | 0.57× |
+| `nbnxm_kernel` | 505 µs | 352 µs | 0.70× |
+| `fftLinesKernel×3` (2 per step) | 633 µs | 439 µs | 0.69× |
+
+Phase 18 did not change any kernel, yet every kernel took 0.70× the time
+in the second trace. The GPU most likely ran at a higher clock in that
+run. So a single pair of traces cannot measure a change like phase 18's.
+That is why phases 17 and 18 measured speed by switching the new path off
+and on in the same binary over interleaved runs, and why per-kernel times
+are worth checking before trusting a ratio of spans.
+
+**Tested** on the traces of phases 14, 17 and 18, a missing file, a file that
+is not a trace, and a trace with no command buffers (each of the last three
+exits with a message).
 
