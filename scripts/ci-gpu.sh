@@ -115,6 +115,13 @@ git -C "$ROOT/gromacs" worktree remove --force "$WT"; WT=""
 step "Standalone Metal backend (metal/)"
 # Configure once: its configure step rewrites the embedded kernel sources, which
 # would relink everything; ninja re-runs cmake itself when a CMake file changes.
+# A build configured from another checkout (scripts/gpu-status.sh uses its own)
+# would look for its sources there, so it is started afresh.
+if [[ -f "$CI_ROOT/build/metal/CMakeCache.txt" ]] \
+   && ! grep -qxF "CMAKE_HOME_DIRECTORY:INTERNAL=$ROOT/metal" "$CI_ROOT/build/metal/CMakeCache.txt"; then
+  echo "metal/ build was configured from another folder; reconfiguring it"
+  rm -rf "$CI_ROOT/build/metal"
+fi
 if [[ ! -f "$CI_ROOT/build/metal/build.ninja" ]]; then
   cmake -G Ninja -S "$ROOT/metal" -B "$CI_ROOT/build/metal" -DCMAKE_BUILD_TYPE=Release > "$CI_ROOT/metal-configure.log" \
     || { tail -30 "$CI_ROOT/metal-configure.log"; fail "configuring metal/ failed"; }
