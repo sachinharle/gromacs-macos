@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 14)
+## Current series: the Metal GPU backend (phase 15)
 
 | Patch | Contents |
 |---|---|
@@ -38,6 +38,7 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0017` | `listed_forces/`, `mdlib/`, `gpu_utils/`: reproducible Metal bonded kernel (fixed-point sums) and update kernels (LINCS corrections summed in a fixed order, per-threadgroup virial slots); one `metal::setReproducible()` switch for all Metal kernels; `metal::ScratchBuffer` |
 | `0018` | `nbnxm/metal/`, `mdrun/`: reproducible Metal free-energy kernels (fixed-point forces, per-entry slots summed in a fixed order by `nbnxm_fep_reduce`), so `-nbfe gpu -reprod` is allowed |
 | `0019` | `gpu_utils/`: one shared Metal command queue per thread-MPI rank instead of per process, so ranks' GPU work can overlap |
+| `0020` | `nbnxm/metal/`: faster `-reprod` non-bonded kernel: fixed-point force atomics spread over lanes, and the two SIMD-groups' i-forces summed before one fixed-point addition |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.
