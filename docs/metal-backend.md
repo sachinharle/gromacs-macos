@@ -49,6 +49,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 18 | Fewer command buffers | `gpu_utils/` | **done**: clears and copies share a command buffer with the next kernel, and markers commit no empty command buffer; 10.7 command buffers per step instead of 18.8, 1.13–1.30× faster with update on the GPU (patch `0022`) |
 | 19 | Trace tool | `scripts/`, `docs/` | **done**: `scripts/metal-trace.py` summarizes a `GMX_METAL_TRACE` trace (GPU time per kernel, idle time and its cause, command buffers and host waits per step) and compares two (no patch) |
 | 20 | Faster host waits | `gpu_utils/` | **done**: host waits spin on per-command-buffer completion events instead of blocking, so the host resumes 33–41 µs after the GPU finishes instead of 57–74 µs; 1.23× faster at 12k atoms with update on the GPU, within noise elsewhere on a loaded CPU; fusing PME launches was measured first and would gain about 0.2% (patch `0023`) |
+| 21 | Documented cross-queue waits | `gpu_utils/` | **done**: a stream on another queue waits for each earlier unfinished command buffer's own completion event, relying only on documented Metal ordering; markers commit no command buffer in multi-queue mode either (20.8 → 15.8 command buffers per step); no slower (patch `0024`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1760,4 +1761,88 @@ pass, and `gpu_utils-test` passes with `GMX_METAL_SPIN_US=0`.
   host. The blit word would save about 20 µs more, if Metal guaranteed that
   ordering.
 - The ~60 µs from commit to GPU start is unchanged.
+
+## Phase 21 details
+
+**The question.** With `GMX_METAL_MULTI_QUEUE=1`, a stream that waits for another
+stream's marker on the GPU waited for one shared-event signal, encoded in an
+empty command buffer committed after the marked work. Phase 20 found that
+command buffers on one queue overlap and can signal out of order. Metal
+documents a signal as coming after its own command buffer's work, not after
+earlier command buffers. So nothing documented made that wait cover the
+earlier work.
+
+**What the GPU does.** A standalone test on the M4 Pro, 200 tries per case:
+
+- Queue A runs a long kernel that writes a flag at its end.
+- Queue A then signals in one of four ways.
+- Queue B waits for the signal and copies the flag.
+
+| Signal on queue A | Stale flags read by queue B |
+|---|---|
+| empty command buffer right after the long one | 0 |
+| the long command buffer itself, at its end | 0 |
+| empty command buffer after a short independent one | 0 |
+| the short independent one (which ran during the long one in 200 of 200) | 0 |
+| no wait at all (control) | 200 |
+
+Even when a later command buffer signalled while the long one was still
+running, which the host can see (phase 20), queue B did not start until the
+long one ended. On this GPU, waits on other queues are evidently released in
+the signalling queue's completion order. Metal does not document this, so it
+may differ on other chips or OS versions.
+
+**The change** (`gpu_utils/metal_runtime.mm`, patch `0024`):
+
+- A wait from another queue now waits, in one command buffer, for the
+  completion event of every command buffer committed up to the marker that
+  has not signalled yet. Each command buffer has had its own completion
+  event since phase 20. This relies only on the documented ordering.
+- When all of them have finished, no command buffer is committed.
+- Markers no longer commit a command buffer in multi-queue mode either. As
+  on a rank's shared queue, they record the stream's position: its last
+  command buffer for host waits, and the count of command buffers committed
+  for GPU waits. `GMX_METAL_NO_BATCHING=1` still commits an empty marker
+  command buffer.
+- The stream's single shared event and `Marker::value` are gone.
+- Waits show in a trace as `wait N`, where N is the number of events waited
+  for.
+
+**Trace** (12,165 atoms, 1000 steps, update on the GPU, multi-queue):
+
+- Phase 20 committed 3,952 waits and 3,446 marker command buffers.
+- Phase 21 commits 3,167 waits: 82 for one event, 1,336 for two, 1,317 for
+  three, 431 for four and one for five. It commits no marker command
+  buffers.
+- Command buffers per step fell from 20.8 to 15.8.
+
+**Speed** (ns/day, the phase 20 binary and this one, both with
+`GMX_METAL_MULTI_QUEUE=1`, 10 interleaved pairs of 2000-step runs,
+non-bonded and PME on the GPU; another job loaded the CPU throughout, so the
+means are noisy):
+
+| System | Update | Phase 20 (mean) | Phase 21 (mean) | Ratio (median of pairs) | Faster in |
+|---|---|---|---|---|---|
+| Lysozyme, 3,775 atoms | CPU | 189 | 198 | 1.11× | 8 of 10 |
+| Lysozyme, 3,775 atoms | GPU | 192 | 205 | 1.05× | 8 of 10 |
+| Water, 12,165 atoms | CPU | 167 | 153 | 1.07× | 7 of 10 |
+| Water, 12,165 atoms | GPU | 169 | 141 | 1.02× | 5 of 10 |
+| Water, 33,675 atoms | CPU | 88 | 93 | 1.02× | 8 of 10 |
+| Water, 33,675 atoms | GPU | 124 | 113 | 1.04× | 8 of 10 |
+
+For the 12,165-atom runs, and the 33,675-atom run with update on the GPU,
+the mean and the median ratio disagree: a few slow runs dominate the mean.
+Read this as no slowdown, with any gain within the noise. The default,
+single-queue mode of one rank is unchanged, since its streams wait for each
+other without GPU waits.
+
+`validate-metal.sh` passes in full, with every `-reprod` case repeating bit
+for bit, both by default and with `GMX_METAL_MULTI_QUEUE=1`. The 104 tests
+pass. `gpu_utils-test` passes with `GMX_METAL_MULTI_QUEUE=1`, alone and
+together with `GMX_METAL_NO_BATCHING=1` or `GMX_METAL_SPIN_US=0`.
+
+**Limit.** If a command buffer fails before its completion signal, a wait on
+another queue may never be released. Before, the signal came from a later
+command buffer. Whether Metal still runs the signal of a failed command
+buffer was not tested.
 
