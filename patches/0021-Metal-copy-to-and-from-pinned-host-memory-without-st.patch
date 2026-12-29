@@ -1,0 +1,435 @@
+From 3f5cf1a04e094b7408596d138ef822c98c22a967 Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 07:03:48 +0530
+Subject: [PATCH] Metal: copy to and from pinned host memory without staging
+
+Every host-device copy used to go through a fresh staging buffer: a
+host-to-device copy allocated one and copied the host data into it on
+the CPU, and a device-to-host copy blitted into one and copied it out
+on the CPU when the host synchronized. On unified memory neither CPU
+copy is needed.
+
+pmalloc, which HostVector uses with PinningPolicy::PinnedIfSupported,
+now returns page-aligned memory wrapped in a no-copy MTLBuffer
+(newBufferWithBytesNoCopy), and the runtime keeps a map of these
+regions. A copy whose host range lies in one is a blit straight from or
+into that memory. As with CUDA pinned memory, an asynchronous copy then
+reads or writes the host memory when the GPU runs it, not when it is
+enqueued. Memory freed while a command buffer still uses it is released
+by the buffer's deallocator when that command buffer completes. Copies
+from or into other memory, and ranges that are not 4-byte multiples,
+keep the staging path. GMX_METAL_NO_ZERO_COPY turns the new path off.
+
+isHostMemoryPinned now reports these regions, so the pinned-memory
+checker tests and the manual pinning test in hostallocator now run on
+Metal too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/CMakeLists.txt          |   4 +-
+ src/gromacs/gpu_utils/gpu_utils_metal.cpp     |  40 +++++
+ src/gromacs/gpu_utils/metal_runtime.h         |  31 +++-
+ src/gromacs/gpu_utils/metal_runtime.mm        | 157 ++++++++++++++++--
+ src/gromacs/gpu_utils/pmalloc_metal.cpp       |  43 +++++
+ src/gromacs/gpu_utils/tests/hostallocator.cpp |   2 +-
+ .../gpu_utils/tests/pinnedmemorychecker.cpp   |   2 +-
+ 7 files changed, 257 insertions(+), 22 deletions(-)
+ create mode 100644 src/gromacs/gpu_utils/gpu_utils_metal.cpp
+ create mode 100644 src/gromacs/gpu_utils/pmalloc_metal.cpp
+
+diff --git a/src/gromacs/gpu_utils/CMakeLists.txt b/src/gromacs/gpu_utils/CMakeLists.txt
+index 5b6009c..1439470 100644
+--- a/src/gromacs/gpu_utils/CMakeLists.txt
++++ b/src/gromacs/gpu_utils/CMakeLists.txt
+@@ -85,10 +85,10 @@ elseif(GMX_GPU_METAL)
+     gmx_add_libgromacs_sources(
+         device_context_metal.cpp
+         device_stream_metal.cpp
+-        gpu_utils_impl.cpp
++        gpu_utils_metal.cpp
+         metal_runtime.mm
+         metalutils.cpp
+-        pmalloc.cpp
++        pmalloc_metal.cpp
+         )
+ elseif(GMX_GPU_SYCL)
+     gmx_add_libgromacs_sources(
+diff --git a/src/gromacs/gpu_utils/gpu_utils_metal.cpp b/src/gromacs/gpu_utils/gpu_utils_metal.cpp
+new file mode 100644
+index 0000000..e2190f5
+--- /dev/null
++++ b/src/gromacs/gpu_utils/gpu_utils_metal.cpp
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ * \brief GPU utility functions for the Metal backend.
++ *
++ * Like gpu_utils_impl.cpp, except that pinned host memory is known.
++ *
++ * \ingroup module_gpu_utils
++ */
++#include "gmxpre.h"
++
++#include "gromacs/utility/arrayref.h"
++
++#include "gpu_utils.h"
++#include "metal_runtime.h"
++
++namespace gmx
++{
++class MDLogger;
++} // namespace gmx
++
++void startGpuProfiler() {}
++
++void stopGpuProfiler() {}
++
++void resetGpuProfiler() {}
++
++bool isHostMemoryPinned(const void* h_ptr)
++{
++    return gmx::metal::isHostMemoryRegistered(h_ptr);
++}
++
++void checkPendingDeviceErrorBetweenSteps() {}
++
++void setupGpuDevicePeerAccess(gmx::ArrayRef<const int> /* gpuIdsToUse */, const gmx::MDLogger& /* mdlog */)
++{
++}
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+index 00c8a67..6ffbf79 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.h
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -16,11 +16,18 @@
+  *    encoded in its own command buffer and committed at once, so work runs in
+  *    submission order with Metal's automatic hazard tracking.
+  *  - Buffers use shared storage (unified memory).
+- *  - Host-to-device copies snapshot the host data into a staging buffer at
+- *    call time and blit it in stream order.
+- *  - Device-to-host copies blit into a staging buffer in stream order; the
+- *    copy into host memory happens when the host synchronizes with the stream
+- *    or with an event marked after the copy.
++ *  - Pinned host memory (pmalloc, which HostVector uses with
++ *    PinningPolicy::PinnedIfSupported) is page-aligned memory wrapped in a
++ *    no-copy MTLBuffer. Copies to and from it are blits straight from and
++ *    into that memory, with no staging buffer and no CPU copy, as CUDA does
++ *    with pinned memory: an asynchronous copy reads or writes the host memory
++ *    when the GPU runs it, so the host must not touch that memory until it
++ *    has synchronized with the copy. GMX_METAL_NO_ZERO_COPY turns this off.
++ *  - Host-to-device copies from other host memory snapshot the host data into
++ *    a staging buffer at call time and blit it in stream order.
++ *  - Device-to-host copies into other host memory blit into a staging buffer
++ *    in stream order; the copy into host memory happens when the host
++ *    synchronizes with the stream or with an event marked after the copy.
+  *  - Events are MTLSharedEvent signals, so one stream can wait for another on
+  *    the GPU without blocking the host.
+  *
+@@ -77,6 +84,20 @@ size_t bufferLength(void* buffer);
+ void*  bufferContents(void* buffer);
+ //! \}
+ 
++/*! \name Pinned host memory
++ *
++ * Page-aligned host memory that the GPU can copy to and from directly (see
++ * above). Memory freed while a command buffer still uses it is released when
++ * that command buffer completes. */
++//! \{
++//! Allocate \p bytes of pinned host memory; returns nullptr on failure.
++void* allocateHostMemory(size_t bytes);
++//! Free memory from allocateHostMemory (nullptr is ignored).
++void freeHostMemory(void* host);
++//! Whether \p host points into memory from allocateHostMemory that the GPU copies to and from directly.
++bool isHostMemoryRegistered(const void* host);
++//! \}
++
+ //! \name Streams
+ //! \{
+ Stream* createStream(bool useTiming);
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index 623ea95..122bd40 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -21,6 +21,7 @@
+ #include <IOKit/IOKitLib.h>
+ 
+ #include <mach/mach_time.h>
++#include <mach/vm_page_size.h>
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -348,6 +349,113 @@ size_t bufferLength(void* buffer)
+     return buffer ? ((__bridge id<MTLBuffer>)buffer).contents : nullptr;
+ }
+ 
++namespace
++{
++//! A block of pinned host memory and the no-copy buffer that wraps it.
++struct HostRegion
++{
++    size_t        bytes;
++    id<MTLBuffer> buffer;
++};
++
++std::map<uintptr_t, HostRegion> s_hostRegions;
++std::mutex                      s_hostRegionMutex;
++
++bool zeroCopyEnabled()
++{
++    static const bool s_enabled = !std::getenv("GMX_METAL_NO_ZERO_COPY") && device() && device().hasUnifiedMemory;
++    return s_enabled;
++}
++
++/*! \brief The no-copy buffer holding [host, host + bytes), or nil.
++ *
++ * \p offset receives the position of \p host in it. Blits need 4-byte multiples,
++ * so ranges that are not get nil too. */
++id<MTLBuffer> findHostRegion(const void* host, size_t bytes, size_t deviceOffset, size_t* offset)
++{
++    const auto p = reinterpret_cast<uintptr_t>(host);
++    if ((p | bytes | deviceOffset) % 4 != 0)
++    {
++        return nil;
++    }
++    std::lock_guard<std::mutex> lock(s_hostRegionMutex);
++    auto                        it = s_hostRegions.upper_bound(p);
++    if (it == s_hostRegions.begin())
++    {
++        return nil;
++    }
++    --it;
++    if (p + bytes > it->first + it->second.bytes)
++    {
++        return nil;
++    }
++    *offset = p - it->first;
++    return it->second.buffer;
++}
++} // namespace
++
++void* allocateHostMemory(size_t bytes)
++{
++    // A no-copy buffer needs page-aligned memory and a whole number of pages.
++    const size_t page   = vm_page_size;
++    const size_t length = std::max<size_t>(page, (bytes + page - 1) / page * page);
++    void*        host   = nullptr;
++    if (posix_memalign(&host, page, length) != 0)
++    {
++        return nullptr;
++    }
++    if (!zeroCopyEnabled())
++    {
++        return host;
++    }
++    @autoreleasepool
++    {
++        // The deallocator runs when the last reference goes, which can be a
++        // command buffer that completes after freeHostMemory.
++        id<MTLBuffer> b = [device() newBufferWithBytesNoCopy:host
++                                                      length:length
++                                                     options:MTLResourceStorageModeShared
++                                                 deallocator:^(void* pointer, NSUInteger) {
++                                                   std::free(pointer);
++                                                 }];
++        if (b)
++        {
++            std::lock_guard<std::mutex> lock(s_hostRegionMutex);
++            s_hostRegions[reinterpret_cast<uintptr_t>(host)] = { length, b };
++        }
++    }
++    return host;
++}
++
++void freeHostMemory(void* host)
++{
++    if (!host)
++    {
++        return;
++    }
++    id<MTLBuffer> b = nil;
++    {
++        std::lock_guard<std::mutex> lock(s_hostRegionMutex);
++        auto it = s_hostRegions.find(reinterpret_cast<uintptr_t>(host));
++        if (it != s_hostRegions.end())
++        {
++            b = it->second.buffer;
++            s_hostRegions.erase(it);
++        }
++    }
++    if (!b)
++    {
++        std::free(host);
++    }
++    // Otherwise dropping b frees the memory, now or when the GPU is done with it.
++}
++
++bool isHostMemoryRegistered(const void* host)
++{
++    size_t offset;
++    return host && findHostRegion(host, 4, 0, &offset) != nil;
++}
++
+ namespace
+ {
+ /* All GROMACS device streams share one Metal command queue, unless
+@@ -479,19 +587,24 @@ void copyToBuffer(Stream* stream, void* buffer, size_t offset, const void* host,
+     }
+     @autoreleasepool
+     {
+-        // Snapshot the host data now; the blit runs in stream order.
+-        id<MTLBuffer> staging = [device() newBufferWithBytes:host
+-                                                      length:bytes
+-                                                     options:MTLResourceStorageModeShared];
+-        id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer]; // retains staging
++        // From pinned memory the blit reads the host memory itself; otherwise
++        // snapshot the host data now. The blit runs in stream order.
++        size_t        hostOffset = 0;
++        id<MTLBuffer> source     = findHostRegion(host, bytes, offset, &hostOffset);
++        const bool    zeroCopy   = source != nil;
++        if (!zeroCopy)
++        {
++            source = [device() newBufferWithBytes:host length:bytes options:MTLResourceStorageModeShared];
++        }
++        id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer]; // retains source
+         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+-        [blit copyFromBuffer:staging
+-                 sourceOffset:0
++        [blit copyFromBuffer:source
++                 sourceOffset:hostOffset
+                      toBuffer:(__bridge id<MTLBuffer>)buffer
+             destinationOffset:offset
+                          size:bytes];
+         [blit endEncoding];
+-        traceCommandBuffer(stream, cb, "copy H2D " + std::to_string(bytes));
++        traceCommandBuffer(stream, cb, (zeroCopy ? "copy H2D pinned " : "copy H2D ") + std::to_string(bytes));
+         commitCommandBuffer(stream, cb, timingEvent);
+         if (sync)
+         {
+@@ -509,16 +622,24 @@ void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, siz
+     }
+     @autoreleasepool
+     {
+-        id<MTLBuffer> staging = [device() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++        // Into pinned memory the blit writes the host memory itself, so nothing
++        // is left to do when the host synchronizes.
++        size_t        hostOffset = 0;
++        id<MTLBuffer> target     = findHostRegion(host, bytes, offset, &hostOffset);
++        const bool    zeroCopy   = target != nil;
++        if (!zeroCopy)
++        {
++            target = [device() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++        }
+         id<MTLCommandBuffer>      cb   = [stream->queue commandBuffer];
+         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+         [blit copyFromBuffer:(__bridge id<MTLBuffer>)buffer
+                  sourceOffset:offset
+-                     toBuffer:staging
+-            destinationOffset:0
++                     toBuffer:target
++            destinationOffset:hostOffset
+                          size:bytes];
+         [blit endEncoding];
+-        traceCommandBuffer(stream, cb, "copy D2H " + std::to_string(bytes));
++        traceCommandBuffer(stream, cb, (zeroCopy ? "copy D2H pinned " : "copy D2H ") + std::to_string(bytes));
+ 
+         std::lock_guard<std::mutex> lock(stream->mutex);
+         [cb commit];
+@@ -528,9 +649,19 @@ void copyFromBuffer(Stream* stream, void* host, void* buffer, size_t offset, siz
+         {
+             *timingEvent = (__bridge_retained void*)cb;
+         }
+-        stream->pending.push_back({ host, staging, bytes, cb, stream->seq });
++        if (!zeroCopy)
++        {
++            stream->pending.push_back({ host, target, bytes, cb, stream->seq });
++        }
+         if (sync)
+         {
++            if (zeroCopy)
++            {
++                const double waitStart = hostTimeSeconds();
++                [cb waitUntilCompleted];
++                traceHostWait(cb, "host sync", waitStart);
++                checkCommandBuffer(cb);
++            }
+             flushPendingLocked(stream, stream->seq);
+         }
+     }
+diff --git a/src/gromacs/gpu_utils/pmalloc_metal.cpp b/src/gromacs/gpu_utils/pmalloc_metal.cpp
+new file mode 100644
+index 0000000..af1999e
+--- /dev/null
++++ b/src/gromacs/gpu_utils/pmalloc_metal.cpp
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Pinned host memory for the Metal backend.
++ *
++ * pmalloc returns page-aligned memory that the Metal runtime wraps in a
++ * no-copy buffer, so device copies to and from it need no staging buffer
++ * (see metal_runtime.h). HostVector uses it with PinningPolicy::PinnedIfSupported.
++ *
++ * \ingroup module_gpu_utils
++ */
++
++#include "gmxpre.h"
++
++#include "pmalloc.h"
++
++#include "gromacs/utility/fatalerror.h"
++
++#include "metal_runtime.h"
++
++void pmalloc(void** h_ptr, size_t nbytes, const DeviceContext* /*context*/)
++{
++    *h_ptr = gmx::metal::allocateHostMemory(nbytes);
++    if (*h_ptr == nullptr)
++    {
++        gmx_fatal(FARGS, "Failed to allocate %zu bytes of pinned host memory", nbytes);
++    }
++}
++
++void pfree(void* h_ptr, const DeviceContext* /*context*/)
++{
++    gmx::metal::freeHostMemory(h_ptr);
++}
++
++void pmallocSetDefaultDeviceContext(const DeviceContext* /*context*/)
++{
++    // Pinned memory does not depend on a context: Metal has one device.
++}
++
++void pmallocClearDefaultDeviceContext() {}
+diff --git a/src/gromacs/gpu_utils/tests/hostallocator.cpp b/src/gromacs/gpu_utils/tests/hostallocator.cpp
+index ab6cf5a..35a6ee8 100644
+--- a/src/gromacs/gpu_utils/tests/hostallocator.cpp
++++ b/src/gromacs/gpu_utils/tests/hostallocator.cpp
+@@ -364,7 +364,7 @@ TYPED_TEST(HostAllocatorTestCopyable, TransfersWithPinningWorkWithDevice)
+ 
+ #endif
+ 
+-#if GMX_GPU_CUDA || GMX_GPU_HIP
++#if GMX_GPU_CUDA || GMX_GPU_HIP || GMX_GPU_METAL
+ 
+ // While we can allocate pinned memory with SYCL, we don't support isHostMemoryPinned yet. See #4522
+ 
+diff --git a/src/gromacs/gpu_utils/tests/pinnedmemorychecker.cpp b/src/gromacs/gpu_utils/tests/pinnedmemorychecker.cpp
+index d7028f5..85a9062 100644
+--- a/src/gromacs/gpu_utils/tests/pinnedmemorychecker.cpp
++++ b/src/gromacs/gpu_utils/tests/pinnedmemorychecker.cpp
+@@ -41,7 +41,7 @@
+ 
+ #include "config.h"
+ 
+-#if GMX_GPU_CUDA || GMX_GPU_HIP
++#if GMX_GPU_CUDA || GMX_GPU_HIP || GMX_GPU_METAL
+ 
+ #    include <vector>
+ 

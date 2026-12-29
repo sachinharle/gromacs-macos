@@ -10,8 +10,10 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 - **Unified memory.** CPU and GPU share physical memory. `MTLStorageModeShared`
   buffers could make host↔device copies unnecessary, with the CPU writing
   coordinates and reading forces in place. Phase 2 still performs real
-  copies, keeping GROMACS' stream-ordered semantics; dropping them is a later
-  optimisation.
+  copies, keeping GROMACS' stream-ordered semantics, each through a staging
+  buffer. Phase 17 drops the staging buffers and CPU copies for pinned host
+  memory; the GPU-side blit between host memory and the device buffer
+  remains.
 - **FP32 only.** Apple GPUs have no FP64. GROMACS GPU kernels are already
   mixed precision (FP32), so this matches. Double-precision builds stay CPU-only.
 - **SIMD-group width of 32**, like a CUDA warp. The NBNXM GPU cluster layout
@@ -43,6 +45,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 14 | Several thread-MPI ranks | `gpu_utils/`, `scripts/` | **done**: domain decomposition and a separate PME rank validated, also under `-reprod`; one command queue per rank, up to 1.36× faster with a PME rank (patch `0019`) |
 | 15 | Faster `-reprod` | `nbnxm/metal/`, `scripts/` | **done**: fixed-point atomics spread over lanes and one i-force addition per threadgroup; the `-reprod` non-bonded step takes 0.89–0.91× the time, up to 1.10× faster end to end (patch `0020`) |
 | 16 | GPU CI on a self-hosted Mac | `.github/`, `scripts/`, `docs/` | **done**: `gpu` workflow and `scripts/ci-gpu.sh` build, test and validate on a real Apple GPU; incremental, 80 s for a one-file change; off until a runner is registered (no patch) |
+| 17 | Zero-copy host transfers | `gpu_utils/` | **done**: pinned host memory is wrapped in no-copy Metal buffers, so copies to and from it need no staging buffer or CPU copy; 1.02–1.27× faster, most with update on the CPU (patch `0021`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -1445,3 +1448,75 @@ Most of a warm run is the tests (about 30 s) and the validation (35–40
 s). A second run started while one was going was refused, and the first ran
 on. The validation uses the Metal build for both sides, with `-nb cpu` for
 the CPU reference, so the job needs only one build.
+
+## Phase 17 details
+
+Every host↔device copy used to go through a staging buffer made for that
+copy. A host-to-device copy allocated one and copied the host data into it
+on the CPU when the copy was enqueued. A device-to-host copy blitted into
+one and copied it out on the CPU when the host synchronized. With update on
+the CPU, coordinates go to the GPU twice per step and forces come back
+once, so each step paid for three buffer allocations and about three times
+the coordinate array in CPU copies. In a 1000-step trace at 12,165 atoms the
+device-to-host copies alone cost 103 ms of host waiting and copying.
+
+Phase 17 (`gpu_utils/`, patch `0021`) removes both CPU copies for pinned
+memory:
+
+- `pmalloc` (which `HostVector` uses with `PinningPolicy::PinnedIfSupported`)
+  now returns page-aligned memory wrapped in a no-copy `MTLBuffer`
+  (`newBufferWithBytesNoCopy`). GROMACS already pins the arrays that move
+  every step: in the traced runs below, every copy was to or from pinned
+  memory.
+- A copy whose host range is in such a buffer is one blit straight from or
+  into that memory: no staging buffer, no CPU copy, nothing left to do when
+  the host synchronizes.
+- The semantics become those of CUDA pinned memory: an asynchronous copy
+  reads or writes the host memory when the GPU runs it, not when it is
+  enqueued. GROMACS' GPU code is already written for that.
+- Memory freed while a command buffer still uses it is released by the
+  buffer's deallocator when that command buffer completes.
+- Copies to or from other memory, and ranges that are not 4-byte multiples,
+  keep the staging path. `GMX_METAL_NO_ZERO_COPY=1` turns the new path off.
+- `isHostMemoryPinned` now reports these buffers, so the pinned-memory
+  checker tests and the manual pinning test in `gpu_utils-test` run on
+  Metal too.
+
+The device buffers stay separate from host memory, so the GPU blit between
+the two remains (about 20–30 µs per coordinate copy at these sizes). Having
+the kernels read host memory directly would remove it, but each device
+buffer would then have to alias its host array, which GROMACS' data layout
+does not provide.
+
+**Trace** (12,165 atoms, update on the CPU, 1000 steps): all 2,103
+host-to-device and 1,168 device-to-host copies took the direct path, and
+the 1,168 "host copy" waits (103 ms) are gone.
+
+**Speed** (ns/day, the same binary with `GMX_METAL_NO_ZERO_COPY=1` and
+without, 10 interleaved pairs of 2000-step runs, non-bonded and PME on the
+GPU; M4 Pro). Another job used about 5 CPU cores throughout and runs varied
+up to 2× from one to the next, so read the ratio, the median over pairs,
+and how often the new path won rather than the absolute speeds:
+
+| System | Update | Staging | Zero-copy | Ratio | Faster in |
+|---|---|---|---|---|---|
+| Lysozyme, 3,775 atoms | CPU | 200 | 204 | 1.03× | 9 of 10 |
+| Lysozyme, 3,775 atoms | GPU | 257 | 298 | 1.13× | 9 of 10 |
+| Water, 12,165 atoms | CPU | 119 | 150 | 1.13× | 10 of 10 |
+| Water, 12,165 atoms | GPU | 251 | 290 | 1.12× | 9 of 10 |
+| Water, 33,675 atoms | CPU | 92 | 119 | 1.27× | 10 of 10 |
+| Water, 33,675 atoms | GPU | 193 | 188 | 1.02× | 7 of 10 |
+
+The gains are larger than the CPU copies alone would explain, probably
+because, on a loaded CPU, the allocations and copies delayed the thread that
+launches the next GPU work. That was not measured on its own. With update
+on the GPU, coordinates and forces stay on the GPU between search steps, so
+less is gained there; the gains at the two smaller sizes may be partly
+noise. `validate-metal.sh` passes in full, every `-reprod` case still
+repeats bit for bit, and the 104 tests pass, as does `gpu_utils-test` with
+`GMX_METAL_NO_ZERO_COPY=1`.
+
+**Memory.** Each pinned allocation is rounded up to whole 16 KiB pages, so
+a small pinned array (an energy output, say) takes 16 KiB. How much this
+adds in total was not measured.
+
