@@ -1,0 +1,1028 @@
+From efbbfdbd6fcd6c1a857ac4019d9f6eb93ad51deb Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:42:06 +0530
+Subject: [PATCH 12/13] nbnxm: free-energy non-bonded kernels on Metal
+
+Port of the CUDA free-energy kernels (nbfe_cuda_kernel.cuh,
+nbfe_foreign_cuda_kernel.cuh) to Metal: Beutler soft-core with
+sc-power 1 or 2, both end states, perturbed pairs from the atom-pair
+FEP list. One 32-wide SIMD-group handles one i-atom entry, one j-atom
+per lane; i forces, shift forces, energies and dV/dlambda are reduced
+with simd_sum and added atomically. The foreign kernel evaluates the
+current lambda and every foreign lambda per pair and writes only
+energies and dV/dlambda.
+
+Flavours are function constants: electrostatics (cut-off, reaction
+field, Ewald with the analytical correction, as in the Metal non-bonded
+kernel), LJ (plain, geometric and LB combination, force and potential
+switch), twin cut-off and energies. MSL has no erf, so the Ewald
+exclusion correction uses a Taylor series below 0.5 (the self pair has
+beta*r ~ 2e-3, where 1 - erfc would lose most digits) and 1 - erfc
+above. The kernels are a separate library, compiled at the first
+free-energy launch.
+
+The host side reuses the backend-neutral FEP list and lambda uploads;
+the per-atom A/B charge and LJ parameter upload, until now CUDA-only, is
+enabled for Metal, with static_asserts that hold for both backends.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/nbnxm/freeenergydispatch.cpp      |   2 +-
+ src/gromacs/nbnxm/metal/CMakeLists.txt        |   3 +
+ .../nbnxm/metal/nbnxm_fep_metal_kernels.metal | 650 ++++++++++++++++++
+ src/gromacs/nbnxm/metal/nbnxm_metal.cpp       | 152 +++-
+ src/gromacs/nbnxm/metal/nbnxm_metal_types.h   |  32 +
+ src/gromacs/nbnxm/nbnxm.h                     |   2 +-
+ src/gromacs/nbnxm/nbnxm_gpu.h                 |   2 +-
+ src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp     |  20 +-
+ 8 files changed, 844 insertions(+), 19 deletions(-)
+ create mode 100644 src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal
+
+diff --git a/src/gromacs/nbnxm/freeenergydispatch.cpp b/src/gromacs/nbnxm/freeenergydispatch.cpp
+index b29ed9c..15d1b52 100644
+--- a/src/gromacs/nbnxm/freeenergydispatch.cpp
++++ b/src/gromacs/nbnxm/freeenergydispatch.cpp
+@@ -453,7 +453,7 @@ void nonbonded_verlet_t::dispatchFreeEnergyCpuKernels(const gmx::ArrayRefWithPad
+                                                       wcycle_);
+ }
+ 
+-#if GMX_GPU && !GMX_GPU_CUDA
++#if GMX_GPU && !GMX_GPU_CUDA && !GMX_GPU_METAL
+ [[noreturn]]
+ #endif
+ void nonbonded_verlet_t::dispatchFreeEnergyGpuKernels(gmx::InteractionLocality       iLocality,
+diff --git a/src/gromacs/nbnxm/metal/CMakeLists.txt b/src/gromacs/nbnxm/metal/CMakeLists.txt
+index f198f92..4d66578 100644
+--- a/src/gromacs/nbnxm/metal/CMakeLists.txt
++++ b/src/gromacs/nbnxm/metal/CMakeLists.txt
+@@ -11,4 +11,7 @@ if(GMX_GPU_METAL)
+     gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/nbnxm_metal_kernels.metal
+                            ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/nbnxm_metal_kernels_source.h
+                            c_nbnxmMetalKernelSource)
++    gmx_metal_embed_source(${CMAKE_CURRENT_SOURCE_DIR}/nbnxm_fep_metal_kernels.metal
++                           ${CMAKE_BINARY_DIR}/src/gromacs/metal_generated/nbnxm_fep_metal_kernels_source.h
++                           c_nbnxmFepMetalKernelSource)
+ endif()
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal b/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal
+new file mode 100644
+index 0000000..cf4f0f2
+--- /dev/null
++++ b/src/gromacs/nbnxm/metal/nbnxm_fep_metal_kernels.metal
+@@ -0,0 +1,650 @@
++/*
++ * This file is part of the GROMACS molecular simulation package.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++/*! \internal \file
++ *  \brief Metal non-bonded free-energy kernels.
++ *
++ *  Port of the CUDA kernels (cuda/nbfe_cuda_kernel.cuh and
++ *  cuda/nbfe_foreign_cuda_kernel.cuh): Beutler soft-core, A and B states,
++ *  perturbed pairs taken from the atom-pair FEP list. One 32-wide SIMD-group
++ *  handles one i-atom entry, one j-atom per lane; a threadgroup of 64 threads
++ *  holds two entries. Kernel flavours are function constants.
++ *
++ *  - nbnxm_fep_kernel: forces, and with kCalcEnergies the energies and dV/dlambda
++ *    at the current lambda.
++ *  - nbnxm_fep_foreign_kernel: energies and dV/dlambda at the current lambda
++ *    (index 0) and at every foreign lambda (index 1..nLambda).
++ *
++ *  Both Ewald flavours use the analytical Ewald correction, as the Metal
++ *  non-bonded kernel does. LJ-PME is not supported (mdrun keeps such runs on
++ *  the CPU).
++ *
++ *  \ingroup module_nbnxm
++ */
++#include <metal_stdlib>
++using namespace metal;
++
++// Electrostatics: 0 = plain cut-off, 1 = reaction-field, 2 = Ewald (analytical)
++constant int  kElec           [[function_constant(0)]];
++// VdW: 0 = cut-off, 1 = cut-off geometric comb., 2 = cut-off LB comb., 3 = force switch,
++//      4 = potential switch
++constant int  kVdw            [[function_constant(1)]];
++constant bool kVdwCutoffCheck [[function_constant(2)]]; // twin cut-off (rvdw < rcoulomb)
++constant bool kCalcEnergies   [[function_constant(3)]];
++
++constant constexpr int   c_centralShift = 22;
++constant constexpr float c_minDist2     = 3.82e-07f; // c_nbnxnMinDistanceSquared
++constant constexpr float c_oneSixth     = 0.16666667f;
++constant constexpr float c_oneTwelfth   = 0.08333333f;
++constant constexpr float c_2SqrtPi      = 1.1283791670955126f; // 2/sqrt(pi)
++
++constant bool c_ljComb    = (kVdw == 1 || kVdw == 2);
++constant bool c_ljCombLB  = (kVdw == 2);
++constant bool c_ljFSwitch = (kVdw == 3);
++constant bool c_ljPSwitch = (kVdw == 4);
++constant bool c_ewald     = (kElec == 2);
++
++struct ShiftConsts  { float c2; float c3; float cpot; };
++struct SwitchConsts { float c3; float c4; float c5; };
++
++//! Must match MetalFepParams in nbnxm_metal_types.h.
++struct FepParams
++{
++    int          numTypes;
++    float        epsfac;
++    float        cRf;
++    float        twoKrf;
++    float        ewaldBeta;
++    float        shEwald;
++    float        rcoulombSq;
++    float        rvdwSq;
++    float        rvdwSwitch;
++    ShiftConsts  dispersionShift;
++    ShiftConsts  repulsionShift;
++    SwitchConsts vdwSwitch;
++    float        alphaCoul;
++    float        alphaVdw;
++    float        sigma6WithInvalidSigma;
++    float        sigma6Minimum;
++    float        lambdaCoul;
++    float        lambdaVdw;
++    int          lambdaPower;
++    int          numiAtoms;
++    int          calcFshift;
++    int          haveExclusions; // 0: every listed pair interacts
++    int          numLambda;      // foreign lambdas, for the foreign kernel
++};
++
++// Analytical Ewald force correction, from GROMACS pmeCorrF().
++static inline float pmecorrF(float z2)
++{
++    const float FN6 = -1.7357322914161492954e-8f;
++    const float FN5 = 1.4703624142580877519e-6f;
++    const float FN4 = -0.000053401640219807709149f;
++    const float FN3 = 0.0010054721316683106153f;
++    const float FN2 = -0.019278317264888380590f;
++    const float FN1 = 0.069670166153766424023f;
++    const float FN0 = -0.75225204789749321333f;
++    const float FD4 = 0.0011193462567257629232f;
++    const float FD3 = 0.014866955030185295499f;
++    const float FD2 = 0.11583842382862377919f;
++    const float FD1 = 0.50736591960530292870f;
++    const float FD0 = 1.0f;
++
++    const float z4 = z2 * z2;
++    float polyFD0 = FD4 * z4 + FD2;
++    float polyFD1 = FD3 * z4 + FD1;
++    polyFD0       = polyFD0 * z4 + FD0;
++    polyFD0       = polyFD1 * z2 + polyFD0;
++    polyFD0       = 1.0f / polyFD0;
++
++    float polyFN0 = FN6 * z4 + FN4;
++    float polyFN1 = FN5 * z4 + FN3;
++    polyFN0       = polyFN0 * z4 + FN2;
++    polyFN1       = polyFN1 * z4 + FN1;
++    polyFN0       = polyFN0 * z4 + FN0;
++    polyFN0       = polyFN1 * z2 + polyFN0;
++    return polyFN0 * polyFD0;
++}
++
++// erf for x >= 0. MSL has no erf. Below 0.5 a Taylor series (the self pair has
++// x ~ 2e-3, where 1 - erfc would lose most digits); above, 1 - erfc with the
++// erfc fit of the non-bonded kernel (fractional error < 1.2e-7).
++static inline float erfPos(float x)
++{
++    if (x < 0.5f)
++    {
++        const float x2 = x * x;
++        return c_2SqrtPi * x
++               * (1.0f + x2 * (-1.0f / 3.0f + x2 * (1.0f / 10.0f + x2 * (-1.0f / 42.0f
++               + x2 * (1.0f / 216.0f + x2 * (-1.0f / 1320.0f + x2 * (1.0f / 9360.0f)))))));
++    }
++    const float t     = 1.0f / (1.0f + 0.5f * x);
++    const float erfcV = t * exp(-x * x - 1.26551223f
++                        + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f
++                        + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f
++                        + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
++    return 1.0f - erfcV;
++}
++
++static inline float3 loadVec3(device const float* v, int i)
++{
++    return float3(v[3 * i], v[3 * i + 1], v[3 * i + 2]);
++}
++
++static inline void atomicAdd3(device atomic_float* f, int a, float3 v)
++{
++    atomic_fetch_add_explicit(&f[3 * a],     v.x, memory_order_relaxed);
++    atomic_fetch_add_explicit(&f[3 * a + 1], v.y, memory_order_relaxed);
++    atomic_fetch_add_explicit(&f[3 * a + 2], v.z, memory_order_relaxed);
++}
++
++//! The lambda-independent part of a perturbed pair: charges and LJ parameters of both states.
++struct PairStates
++{
++    float qq[2];
++    float c6[2];
++    float c12[2];
++    float sigma6[2];
++    float alphaCoulEff;
++    float alphaVdwEff;
++};
++
++static inline float sigma6FromC6C12(float c6, float c12, constant FepParams& p)
++{
++    return (c6 > 0.0f && c12 > 0.0f) ? max(0.5f * c12 / c6, p.sigma6Minimum) : p.sigma6WithInvalidSigma;
++}
++
++static inline PairStates pairStates(constant FepParams& p,
++                                    bool                useSoftCore,
++                                    float2              qi,  // (qA, qB) * epsfac
++                                    float2              qj,
++                                    int2                typei,
++                                    int2                typej,
++                                    float4              ljci, // (A.x, A.y, B.x, B.y)
++                                    float4              ljcj,
++                                    device const float2* nbfp)
++{
++    PairStates s;
++    s.qq[0] = qi.x * qj.x;
++    s.qq[1] = qi.y * qj.y;
++    for (int k = 0; k < 2; k++)
++    {
++        if (!c_ljComb)
++        {
++            // 6*C6 and 12*C12
++            const float2 c6c12 = nbfp[p.numTypes * (k == 0 ? typei.x : typei.y) + (k == 0 ? typej.x : typej.y)];
++            s.c6[k]            = c6c12.x;
++            s.c12[k]           = c6c12.y;
++            s.sigma6[k]        = useSoftCore ? sigma6FromC6C12(s.c6[k], s.c12[k], p) : 0.0f;
++        }
++        else
++        {
++            const float2 ci = (k == 0) ? ljci.xy : ljci.zw;
++            const float2 cj = (k == 0) ? ljcj.xy : ljcj.zw;
++            if (!c_ljCombLB)
++            {
++                s.c6[k]     = ci.x * cj.x;
++                s.c12[k]    = ci.y * cj.y;
++                s.sigma6[k] = useSoftCore ? sigma6FromC6C12(s.c6[k], s.c12[k], p) : 0.0f;
++            }
++            else
++            {
++                // 2^(1/6)*sigma and 12*epsilon
++                const float sigma   = (ci.x == 0.0f || cj.x == 0.0f) ? 0.0f : ci.x + cj.x;
++                const float epsilon = ci.y * cj.y;
++                const float sigma2  = sigma * sigma;
++                const float sigma6  = sigma2 * sigma2 * sigma2;
++                s.c6[k]             = epsilon * sigma6;
++                s.c12[k]            = s.c6[k] * sigma6;
++                s.sigma6[k]         = 0.0f;
++                if (useSoftCore)
++                {
++                    s.sigma6[k] = (s.c6[k] > 0.0f && s.c12[k] > 0.0f) ? max(sigma6 * 0.5f, p.sigma6Minimum)
++                                                                      : p.sigma6WithInvalidSigma;
++                }
++            }
++        }
++    }
++    // Soft-core only where one end state has no repulsion: it is there to avoid infinities
++    const bool noSoftCore = useSoftCore && (s.c12[0] > 0.0f) && (s.c12[1] > 0.0f);
++    s.alphaVdwEff         = noSoftCore ? 0.0f : p.alphaVdw;
++    s.alphaCoulEff        = noSoftCore ? 0.0f : p.alphaCoul;
++    return s;
++}
++
++//! Interaction of one perturbed pair at (lambdaCoul, lambdaVdw).
++struct PairOutput
++{
++    float fScal; // force / distance
++    float eEl;
++    float eLj;
++    float dvdlEl;
++    float dvdlLj;
++};
++
++static inline PairOutput evaluatePair(constant FepParams& p,
++                                      thread const PairStates& s,
++                                      bool  useSoftCore,
++                                      float lambdaCoul,
++                                      float lambdaVdw,
++                                      float r2,   // clamped to c_minDist2
++                                      float invR,
++                                      bool  pairIncluded,
++                                      bool  withinCutoff,
++                                      bool  selfPair,
++                                      bool  energies)
++{
++    PairOutput out = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
++
++    const float lfC[2]  = { 1.0f - lambdaCoul, lambdaCoul };
++    const float lfV[2]  = { 1.0f - lambdaVdw, lambdaVdw };
++    const float dLf[2]  = { -1.0f, 1.0f };
++    const int   lp      = p.lambdaPower;
++    constexpr float c_softcoreRPower = 6.0f;
++
++    const float invR2 = invR * invR;
++
++    if (pairIncluded && withinCutoff)
++    {
++        float rpm2, rp;
++        if (useSoftCore)
++        {
++            rpm2 = r2 * r2;
++            rp   = rpm2 * r2;
++        }
++        else
++        {
++            rpm2 = invR2;
++            rp   = 1.0f;
++        }
++
++        for (int k = 0; k < 2; k++)
++        {
++            const float scLfC = (lp == 2) ? (1.0f - lfC[k]) * (1.0f - lfC[k]) : (1.0f - lfC[k]);
++            const float scLfV = (lp == 2) ? (1.0f - lfV[k]) * (1.0f - lfV[k]) : (1.0f - lfV[k]);
++
++            float fC = 0.0f, fV = 0.0f, vC = 0.0f, vV = 0.0f;
++
++            const bool nonZeroState = (s.qq[k] != 0.0f) || (s.c6[k] != 0.0f) || (s.c12[k] != 0.0f);
++            if (nonZeroState)
++            {
++                float rPInvC, r2C, rInvC, rPInvV, r2V, rInvV;
++                if (useSoftCore)
++                {
++                    rPInvC = 1.0f / (s.alphaCoulEff * scLfC * s.sigma6[k] + rp);
++                    r2C    = precise::powr(rPInvC, -1.0f / 3.0f);
++                    rInvC  = rsqrt(r2C);
++                    if ((s.alphaCoulEff != s.alphaVdwEff) || (scLfV != scLfC))
++                    {
++                        rPInvV = 1.0f / (s.alphaVdwEff * scLfV * s.sigma6[k] + rp);
++                        r2V    = precise::powr(rPInvV, -1.0f / 3.0f);
++                        rInvV  = rsqrt(r2V);
++                    }
++                    else
++                    {
++                        rPInvV = rPInvC;
++                        r2V    = r2C;
++                        rInvV  = rInvC;
++                    }
++                }
++                else
++                {
++                    rPInvC = 1.0f;
++                    r2C    = r2;
++                    rInvC  = invR;
++                    rPInvV = 1.0f;
++                    r2V    = r2;
++                    rInvV  = invR;
++                }
++
++                if (s.c6[k] != 0.0f || s.c12[k] != 0.0f)
++                {
++                    const float rInv6  = useSoftCore ? rPInvV : invR2 * invR2 * invR2;
++                    const float vVdw6  = s.c6[k] * rInv6;
++                    const float vVdw12 = s.c12[k] * rInv6 * rInv6;
++                    fV                 = vVdw12 - vVdw6;
++                    vV = (vVdw12 + s.c12[k] * p.repulsionShift.cpot) * c_oneTwelfth
++                         - (vVdw6 + s.c6[k] * p.dispersionShift.cpot) * c_oneSixth;
++
++                    if (c_ljFSwitch)
++                    {
++                        // force times r (ljForceSwitch<., true>)
++                        const float r       = r2V * rInvV;
++                        const float rSwitch = max(r - p.rvdwSwitch, 0.0f);
++                        const ShiftConsts d = p.dispersionShift;
++                        const ShiftConsts q = p.repulsionShift;
++                        fV += -s.c6[k] * (d.c2 + d.c3 * rSwitch) * rSwitch * rSwitch * r
++                              + s.c12[k] * (q.c2 + q.c3 * rSwitch) * rSwitch * rSwitch * r;
++                        vV += s.c6[k] * (d.c2 / 3.0f + d.c3 / 4.0f * rSwitch) * rSwitch * rSwitch * rSwitch
++                              - s.c12[k] * (q.c2 / 3.0f + q.c3 / 4.0f * rSwitch) * rSwitch * rSwitch * rSwitch;
++                    }
++                    if (c_ljPSwitch)
++                    {
++                        // force times r (ljPotentialSwitch<., true>)
++                        const float r       = r2V * rInvV;
++                        const float rSwitch = r - p.rvdwSwitch;
++                        if (rSwitch > 0.0f)
++                        {
++                            const SwitchConsts w = p.vdwSwitch;
++                            const float sw  = 1.0f + (w.c3 + (w.c4 + w.c5 * rSwitch) * rSwitch) * rSwitch * rSwitch * rSwitch;
++                            const float dsw = (3.0f * w.c3 + (4.0f * w.c4 + 5.0f * w.c5 * rSwitch) * rSwitch)
++                                              * rSwitch * rSwitch;
++                            fV = fV * sw - r * vV * dsw;
++                            vV *= sw;
++                        }
++                    }
++                    if (kVdwCutoffCheck && r2 >= p.rvdwSq)
++                    {
++                        fV = 0.0f;
++                        vV = 0.0f;
++                    }
++                }
++
++                if (s.qq[k] != 0.0f)
++                {
++                    if (kElec == 1)
++                    {
++                        fC = s.qq[k] * (rInvC - p.twoKrf * r2C);
++                        vC = s.qq[k] * (rInvC + 0.5f * p.twoKrf * r2C - p.cRf);
++                    }
++                    else if (kElec == 0)
++                    {
++                        fC = s.qq[k] * rInvC;
++                        vC = s.qq[k] * (rInvC - p.cRf);
++                    }
++                    else
++                    {
++                        fC = s.qq[k] * rInvC;
++                        vC = s.qq[k] * (rInvC - p.shEwald);
++                    }
++                }
++                fC *= rPInvC;
++                fV *= rPInvV;
++            }
++
++            if (energies)
++            {
++                const float scDlC = dLf[k] * lp / c_softcoreRPower * ((lp == 2) ? (1.0f - lfC[k]) : 1.0f);
++                const float scDlV = dLf[k] * lp / c_softcoreRPower * ((lp == 2) ? (1.0f - lfV[k]) : 1.0f);
++                out.eEl += lfC[k] * vC;
++                out.eLj += lfV[k] * vV;
++                out.dvdlEl += vC * dLf[k];
++                out.dvdlLj += vV * dLf[k];
++                if (useSoftCore)
++                {
++                    out.dvdlEl += lfC[k] * s.alphaCoulEff * scDlC * fC * s.sigma6[k];
++                    out.dvdlLj += lfV[k] * s.alphaVdwEff * scDlV * fV * s.sigma6[k];
++                }
++            }
++            out.fScal += lfC[k] * fC * rpm2 + lfV[k] * fV * rpm2;
++        }
++    }
++
++    // Excluded pairs (and, with Ewald, pairs in range): remove what the mesh or
++    // the reaction field adds for them.
++    if (kElec == 0 || kElec == 1)
++    {
++        if (!pairIncluded)
++        {
++            const float ff = (kElec == 0) ? 0.0f : -p.twoKrf;
++            float       vv = (kElec == 0) ? -p.cRf : 0.5f * p.twoKrf * r2 - p.cRf;
++            if (selfPair)
++            {
++                vv *= 0.5f;
++            }
++            for (int k = 0; k < 2; k++)
++            {
++                if (energies)
++                {
++                    out.eEl += lfC[k] * s.qq[k] * vv;
++                    out.dvdlEl += dLf[k] * s.qq[k] * vv;
++                }
++                out.fScal += lfC[k] * s.qq[k] * ff;
++            }
++        }
++    }
++    if (c_ewald)
++    {
++        if (!pairIncluded || r2 < p.rcoulombSq)
++        {
++            const float beta = p.ewaldBeta;
++            float       vLr  = invR * erfPos(r2 * invR * beta);
++            if (selfPair)
++            {
++                vLr *= 0.5f;
++            }
++            const float fLr = -pmecorrF(beta * beta * r2) * beta * beta * beta;
++            for (int k = 0; k < 2; k++)
++            {
++                if (energies)
++                {
++                    out.eEl -= lfC[k] * s.qq[k] * vLr;
++                    out.dvdlEl -= dLf[k] * s.qq[k] * vLr;
++                }
++                out.fScal -= lfC[k] * s.qq[k] * fLr;
++            }
++        }
++    }
++    return out;
++}
++
++//! One perturbed pair's inputs, loaded by one lane.
++struct PairInput
++{
++    PairStates s;
++    float3     rv;
++    float      r2;
++    float      invR;
++    bool       included;
++    bool       withinCutoff;
++    bool       self;
++    int        aj;
++};
++
++static inline PairInput loadPair(constant FepParams&   p,
++                                 bool                  useSoftCore,
++                                 int                   ai,
++                                 float3                xi,
++                                 float2                qi,
++                                 int2                  typei,
++                                 float4                ljci,
++                                 int                   j,
++                                 device const float4*  xq,
++                                 device const float4*  q4,
++                                 device const int4*    atomTypes4,
++                                 device const float4*  ljComb4,
++                                 device const float2*  nbfp,
++                                 device const int*     jjnr,
++                                 device const int*     exclFep)
++{
++    PairInput in;
++    in.aj         = jjnr[j];
++    in.included   = (p.haveExclusions == 0) || (exclFep[j] != 0);
++    in.self       = (in.aj == ai);
++    const float4 xqj = xq[in.aj];
++    const float4 qj  = q4[in.aj];
++    const int2   typej = c_ljComb ? int2(0) : atomTypes4[in.aj].xy;
++    const float4 ljcj  = c_ljComb ? ljComb4[in.aj] : float4(0.0f);
++    in.s             = pairStates(p, useSoftCore, qi, qj.xy, typei, typej, ljci, ljcj, nbfp);
++    in.rv            = xi - xqj.xyz;
++    const float r2   = dot(in.rv, in.rv);
++    const float rCutoffMaxSq = kVdwCutoffCheck ? max(p.rcoulombSq, p.rvdwSq) : p.rcoulombSq;
++    in.withinCutoff  = (r2 < rCutoffMaxSq);
++    // Ensure the distance does not become so small that r^-12 overflows
++    in.r2   = max(r2, c_minDist2);
++    in.invR = rsqrt(in.r2);
++    return in;
++}
++
++kernel void nbnxm_fep_kernel(device const float4*  xq         [[buffer(0)]],
++                             device atomic_float*  f          [[buffer(1)]],
++                             device atomic_float*  fShift     [[buffer(2)]],
++                             device atomic_float*  eLJ        [[buffer(3)]],
++                             device atomic_float*  eElec      [[buffer(4)]],
++                             device atomic_float*  dvdlLJ     [[buffer(5)]],
++                             device atomic_float*  dvdlElec   [[buffer(6)]],
++                             device const float4*  q4         [[buffer(7)]],
++                             device const int4*    atomTypes4 [[buffer(8)]],
++                             device const float4*  ljComb4    [[buffer(9)]],
++                             device const float2*  nbfp       [[buffer(10)]], // (6*C6, 12*C12)
++                             device const float*   shiftVec   [[buffer(11)]],
++                             device const int*     iinr       [[buffer(12)]],
++                             device const int*     jIndex     [[buffer(13)]],
++                             device const int*     jjnr       [[buffer(14)]],
++                             device const int*     shift      [[buffer(15)]],
++                             device const int*     exclFep    [[buffer(16)]],
++                             constant FepParams&   p          [[buffer(17)]],
++                             uint tgid [[threadgroup_position_in_grid]],
++                             uint sgid [[simdgroup_index_in_threadgroup]],
++                             uint sgsz [[simdgroups_per_threadgroup]],
++                             uint lane [[thread_index_in_simdgroup]],
++                             uint simdWidth [[threads_per_simdgroup]])
++{
++    const int entry = int(tgid * sgsz + sgid);
++    if (entry >= p.numiAtoms)
++    {
++        return; // the whole SIMD-group leaves together
++    }
++    const bool  useSoftCore = (p.alphaVdw != 0.0f);
++    const int   nj0         = jIndex[entry];
++    const int   nj1         = jIndex[entry + 1];
++    const int   ai          = iinr[entry];
++    const int   shiftIndex  = shift[entry];
++    const float3 xi         = xq[ai].xyz + loadVec3(shiftVec, shiftIndex);
++    const float2 qi         = q4[ai].xy * p.epsfac;
++    const int2   typei      = c_ljComb ? int2(0) : atomTypes4[ai].xy;
++    const float4 ljci       = c_ljComb ? ljComb4[ai] : float4(0.0f);
++
++    float3 fci    = float3(0.0f);
++    float  eEl    = 0.0f;
++    float  eLj    = 0.0f;
++    float  dvdlEl = 0.0f;
++    float  dvdlLj = 0.0f;
++
++    for (int j = nj0 + int(lane); j < nj1; j += int(simdWidth))
++    {
++        const PairInput in = loadPair(p, useSoftCore, ai, xi, qi, typei, ljci, j,
++                                      xq, q4, atomTypes4, ljComb4, nbfp, jjnr, exclFep);
++        if (!in.withinCutoff && in.included)
++        {
++            continue;
++        }
++        const PairOutput out = evaluatePair(p, in.s, useSoftCore, p.lambdaCoul, p.lambdaVdw, in.r2, in.invR,
++                                            in.included, in.withinCutoff, in.self, kCalcEnergies);
++        if (kCalcEnergies)
++        {
++            eEl += out.eEl;
++            eLj += out.eLj;
++            dvdlEl += out.dvdlEl;
++            dvdlLj += out.dvdlLj;
++        }
++        if (out.fScal != 0.0f)
++        {
++            const float3 fij = in.rv * out.fScal;
++            fci += fij;
++            atomicAdd3(f, in.aj, -fij);
++        }
++    }
++
++    fci = float3(simd_sum(fci.x), simd_sum(fci.y), simd_sum(fci.z));
++    if (kCalcEnergies)
++    {
++        eEl    = simd_sum(eEl);
++        eLj    = simd_sum(eLj);
++        dvdlEl = simd_sum(dvdlEl);
++        dvdlLj = simd_sum(dvdlLj);
++    }
++    if (lane == 0)
++    {
++        atomicAdd3(f, ai, fci);
++        if (p.calcFshift != 0 && shiftIndex != c_centralShift)
++        {
++            atomicAdd3(fShift, shiftIndex, fci);
++        }
++        if (kCalcEnergies)
++        {
++            atomic_fetch_add_explicit(eLJ, eLj, memory_order_relaxed);
++            atomic_fetch_add_explicit(eElec, eEl, memory_order_relaxed);
++            atomic_fetch_add_explicit(dvdlLJ, dvdlLj, memory_order_relaxed);
++            atomic_fetch_add_explicit(dvdlElec, dvdlEl, memory_order_relaxed);
++        }
++    }
++}
++
++kernel void nbnxm_fep_foreign_kernel(device const float4*  xq              [[buffer(0)]],
++                                     device atomic_float*  eLJForeign      [[buffer(3)]],
++                                     device atomic_float*  eElecForeign    [[buffer(4)]],
++                                     device atomic_float*  dvdlLJForeign   [[buffer(5)]],
++                                     device atomic_float*  dvdlElecForeign [[buffer(6)]],
++                                     device const float4*  q4              [[buffer(7)]],
++                                     device const int4*    atomTypes4      [[buffer(8)]],
++                                     device const float4*  ljComb4         [[buffer(9)]],
++                                     device const float2*  nbfp            [[buffer(10)]],
++                                     device const float*   shiftVec        [[buffer(11)]],
++                                     device const int*     iinr            [[buffer(12)]],
++                                     device const int*     jIndex          [[buffer(13)]],
++                                     device const int*     jjnr            [[buffer(14)]],
++                                     device const int*     shift           [[buffer(15)]],
++                                     device const int*     exclFep         [[buffer(16)]],
++                                     constant FepParams&   p               [[buffer(17)]],
++                                     device const float*   allLambdaCoul   [[buffer(18)]],
++                                     device const float*   allLambdaVdw    [[buffer(19)]],
++                                     uint tgid [[threadgroup_position_in_grid]],
++                                     uint sgid [[simdgroup_index_in_threadgroup]],
++                                     uint sgsz [[simdgroups_per_threadgroup]],
++                                     uint lane [[thread_index_in_simdgroup]],
++                                     uint simdWidth [[threads_per_simdgroup]])
++{
++    const int entry = int(tgid * sgsz + sgid);
++    if (entry >= p.numiAtoms)
++    {
++        return;
++    }
++    const bool  useSoftCore = (p.alphaVdw != 0.0f);
++    const int   nj0         = jIndex[entry];
++    const int   nj1         = jIndex[entry + 1];
++    const int   ai          = iinr[entry];
++    const float3 xi         = xq[ai].xyz + loadVec3(shiftVec, shift[entry]);
++    const float2 qi         = q4[ai].xy * p.epsfac;
++    const int2   typei      = c_ljComb ? int2(0) : atomTypes4[ai].xy;
++    const float4 ljci       = c_ljComb ? ljComb4[ai] : float4(0.0f);
++
++    // Every lane takes part in the SIMD-group sums, so lanes past the end of
++    // the list run the loop with no pair (and contribute zero).
++    for (int j0 = nj0; j0 < nj1; j0 += int(simdWidth))
++    {
++        const int  j      = j0 + int(lane);
++        const bool active = (j < nj1);
++        PairInput  in;
++        if (active)
++        {
++            in = loadPair(p, useSoftCore, ai, xi, qi, typei, ljci, j,
++                          xq, q4, atomTypes4, ljComb4, nbfp, jjnr, exclFep);
++        }
++        for (int l = 0; l <= p.numLambda; l++)
++        {
++            const float lambdaCoul = (l == 0) ? p.lambdaCoul : allLambdaCoul[l - 1];
++            const float lambdaVdw  = (l == 0) ? p.lambdaVdw : allLambdaVdw[l - 1];
++            PairOutput  out        = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
++            if (active)
++            {
++                out = evaluatePair(p, in.s, useSoftCore, lambdaCoul, lambdaVdw, in.r2, in.invR,
++                                   in.included, in.withinCutoff, in.self, true);
++            }
++            const float eLj    = simd_sum(out.eLj);
++            const float eEl    = simd_sum(out.eEl);
++            const float dvdlLj = simd_sum(out.dvdlLj);
++            const float dvdlEl = simd_sum(out.dvdlEl);
++            if (lane == 0)
++            {
++                atomic_fetch_add_explicit(&eLJForeign[l], eLj, memory_order_relaxed);
++                atomic_fetch_add_explicit(&eElecForeign[l], eEl, memory_order_relaxed);
++                atomic_fetch_add_explicit(&dvdlLJForeign[l], dvdlLj, memory_order_relaxed);
++                atomic_fetch_add_explicit(&dvdlElecForeign[l], dvdlEl, memory_order_relaxed);
++            }
++        }
++    }
++}
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+index 7ad2924..6ba0130 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal.cpp
+@@ -34,7 +34,8 @@
+ #include "gromacs/utility/gmxassert.h"
+ #include "gromacs/math/functions.h"
+ 
+-#include "nbnxm_metal_kernels_source.h" // generated: c_nbnxmMetalKernelSource
++#include "nbnxm_fep_metal_kernels_source.h" // generated: c_nbnxmFepMetalKernelSource
++#include "nbnxm_metal_kernels_source.h"     // generated: c_nbnxmMetalKernelSource
+ #include "nbnxm_metal_types.h"
+ 
+ namespace gmx
+@@ -305,12 +306,146 @@ void gpu_launch_kernel(NbnxmGpu* nb, const StepWorkload& stepWork, const Interac
+     }
+ }
+ 
+-[[noreturn]] void gpu_launch_free_energy_kernel(NbnxmGpu gmx_unused*                 nb,
+-                                                const SimulationWorkload gmx_unused& simulationWork,
+-                                                const StepWorkload gmx_unused&       stepWork,
+-                                                const InteractionLocality gmx_unused iloc)
++namespace
++{
++
++//! Free-energy kernels: one 32-wide SIMD-group per i-atom entry, two entries per threadgroup.
++constexpr int c_fepThreadsPerGroup = 64;
++constexpr int c_fepEntriesPerGroup = c_fepThreadsPerGroup / 32;
++
++void* getFepPipeline(NbnxmGpu* nb, bool foreign, int elec, int vdw, bool twin, bool energies)
+ {
+-    GMX_THROW(NotImplementedError("Free-energy non-bonded kernels are not implemented for Metal."));
++    // Keys from bit 22 up are free of the other Metal NB pipelines
++    const int key = (1 << 22) | (int(foreign) << 12) | elec | (vdw << 2) | (int(twin) << 6) | (int(energies) << 7);
++    auto it = nb->pipelines.find(key);
++    if (it != nb->pipelines.end())
++    {
++        return it->second;
++    }
++    if (nb->fepLibrary == nullptr)
++    {
++        nb->fepLibrary = metal::compileLibrary(c_nbnxmFepMetalKernelSource);
++    }
++    const metal::FunctionConstant constants[] = {
++        { 0, false, elec },
++        { 1, false, vdw },
++        { 2, true, int(twin) },
++        { 3, true, int(energies) },
++    };
++    void* pso = metal::makePipeline(nb->fepLibrary,
++                                    foreign ? "nbnxm_fep_foreign_kernel" : "nbnxm_fep_kernel",
++                                    constants,
++                                    std::size(constants),
++                                    32,
++                                    c_fepThreadsPerGroup);
++    nb->pipelines[key] = pso;
++    return pso;
++}
++
++} // namespace
++
++void gpu_launch_free_energy_kernel(NbnxmGpu*                 nb,
++                                   const SimulationWorkload& simulationWork,
++                                   const StepWorkload&       stepWork,
++                                   const InteractionLocality iloc)
++{
++    NBAtomDataGpu*      adat         = nb->atdat;
++    NBParamGpu*         nbp          = nb->nbparam;
++    GpuFeplist*         feplist      = nb->feplist[iloc].get();
++    const DeviceStream& deviceStream = *nb->deviceStreams[iloc];
++
++    if (feplist == nullptr || feplist->numiAtoms == 0)
++    {
++        return;
++    }
++    // LJ-PME is rejected for free-energy on the GPU in canUseGpusForNonbondedFe()
++    const int vdw = static_cast<int>(nbp->vdwType);
++    GMX_RELEASE_ASSERT(vdw <= static_cast<int>(VdwType::PSwitch),
++                       "The Metal free-energy kernels do not support LJ-PME");
++
++    MetalFepParams p{};
++    p.numTypes               = adat->numTypes;
++    p.epsfac                 = nbp->epsfac;
++    p.cRf                    = nbp->c_rf;
++    p.twoKrf                 = nbp->two_k_rf;
++    p.ewaldBeta              = nbp->ewald_beta;
++    p.shEwald                = nbp->sh_ewald;
++    p.rcoulombSq             = nbp->rcoulomb_sq;
++    p.rvdwSq                 = nbp->rvdw_sq;
++    p.rvdwSwitch             = nbp->rvdw_switch;
++    p.dispersionShift[0]     = nbp->dispersion_shift.c2;
++    p.dispersionShift[1]     = nbp->dispersion_shift.c3;
++    p.dispersionShift[2]     = nbp->dispersion_shift.cpot;
++    p.repulsionShift[0]      = nbp->repulsion_shift.c2;
++    p.repulsionShift[1]      = nbp->repulsion_shift.c3;
++    p.repulsionShift[2]      = nbp->repulsion_shift.cpot;
++    p.vdwSwitch[0]           = nbp->vdw_switch.c3;
++    p.vdwSwitch[1]           = nbp->vdw_switch.c4;
++    p.vdwSwitch[2]           = nbp->vdw_switch.c5;
++    p.alphaCoul              = nbp->alphaCoul;
++    p.alphaVdw               = nbp->alphaVdw;
++    p.sigma6WithInvalidSigma = nbp->sigma6WithInvalidSigma;
++    p.sigma6Minimum          = nbp->sigma6Minimum;
++    p.lambdaCoul             = nbp->lambdaCoul;
++    p.lambdaVdw              = nbp->lambdaVdw;
++    p.lambdaPower            = nbp->lambdaPower;
++    p.numiAtoms              = feplist->numiAtoms;
++    p.calcFshift             = int(stepWork.computeVirial);
++    p.haveExclusions         = feplist->exclFep ? 1 : 0;
++    p.numLambda              = static_cast<int>(nb->fephostdata->allLambdaCoul.size());
++
++    const int  elec       = elecFlavour(nbp->elecType);
++    const bool twin       = isTwinCut(nbp->elecType);
++    const int  numGroups  = divideRoundUp(feplist->numiAtoms, c_fepEntriesPerGroup);
++    const bool ljComb     = useLjCombRule(nbp->vdwType);
++
++    // Bindings 1-6 are the outputs; the foreign kernel uses 3-6 for its per-lambda arrays.
++    // Unused optional bindings must still be valid buffers; xq stands in for them.
++    metal::KernelArg args[] = {
++        buf(adat->xq),
++        buf(adat->f),
++        buf(adat->fShift),
++        buf(adat->eLJ),
++        buf(adat->eElec),
++        buf(adat->dvdlLJ),
++        buf(adat->dvdlElec),
++        buf(adat->q4),
++        ljComb ? buf(adat->xq) : buf(adat->atomTypes4),
++        ljComb ? buf(adat->ljComb4) : buf(adat->xq),
++        buf(nbp->nbfp, adat->xq),
++        buf(adat->shiftVec),
++        buf(feplist->iinr),
++        buf(feplist->jIndex),
++        buf(feplist->jjnr),
++        buf(feplist->shift),
++        buf(feplist->exclFep, adat->xq),
++        bytes(p),
++        buf(nbp->allLambdaCoul, adat->xq),
++        buf(nbp->allLambdaVdw, adat->xq),
++    };
++
++    metal::dispatch(deviceStream.stream(),
++                    getFepPipeline(nb, false, elec, vdw, twin, stepWork.computeEnergy),
++                    args,
++                    18,
++                    numGroups,
++                    c_fepThreadsPerGroup,
++                    nullptr);
++
++    if (simulationWork.useGpuForeignNonbondedFE && stepWork.computeDhdl && p.numLambda > 0)
++    {
++        args[3] = buf(adat->eLJForeign);
++        args[4] = buf(adat->eElecForeign);
++        args[5] = buf(adat->dvdlLJForeign);
++        args[6] = buf(adat->dvdlElecForeign);
++        metal::dispatch(deviceStream.stream(),
++                        getFepPipeline(nb, true, elec, vdw, twin, true),
++                        args,
++                        std::size(args),
++                        numGroups,
++                        c_fepThreadsPerGroup,
++                        nullptr);
++    }
+ }
+ 
+ void gpu_init_platform_specific(NbnxmGpu* nb)
+@@ -330,6 +465,11 @@ void gpu_free_platform_specific(NbnxmGpu* nb)
+     nb->pipelines.clear();
+     metal::releaseObject(nb->library);
+     nb->library = nullptr;
++    if (nb->fepLibrary != nullptr)
++    {
++        metal::releaseObject(nb->fepLibrary);
++        nb->fepLibrary = nullptr;
++    }
+ }
+ 
+ int gpu_min_ci_balanced(NbnxmGpu* nb)
+diff --git a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+index 63c149d..0ae288a 100644
+--- a/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
++++ b/src/gromacs/nbnxm/metal/nbnxm_metal_types.h
+@@ -57,6 +57,36 @@ struct MetalNbParams
+     int   numSci;
+ };
+ 
++/*! \internal
++ * \brief Parameters of the free-energy kernels; must match FepParams in nbnxm_fep_metal_kernels.metal.
++ */
++struct MetalFepParams
++{
++    int   numTypes;
++    float epsfac;
++    float cRf;
++    float twoKrf;
++    float ewaldBeta;
++    float shEwald;
++    float rcoulombSq;
++    float rvdwSq;
++    float rvdwSwitch;
++    float dispersionShift[3]; //!< c2, c3, cpot
++    float repulsionShift[3];  //!< c2, c3, cpot
++    float vdwSwitch[3];       //!< c3, c4, c5
++    float alphaCoul;
++    float alphaVdw;
++    float sigma6WithInvalidSigma;
++    float sigma6Minimum;
++    float lambdaCoul;
++    float lambdaVdw;
++    int   lambdaPower;
++    int   numiAtoms;
++    int   calcFshift;
++    int   haveExclusions;
++    int   numLambda;
++};
++
+ /*! \internal
+  * \brief Main data structure for Metal nonbonded force calculations.
+  */
+@@ -66,6 +96,8 @@ struct NbnxmGpu
+     const DeviceContext* deviceContext_;
+     //! Compiled kernel library (see metal_runtime.h)
+     void* library = nullptr;
++    //! Free-energy kernel library, compiled at the first free-energy launch
++    void* fepLibrary = nullptr;
+     //! Compute pipelines, keyed by kernel flavour
+     std::map<int, void*> pipelines;
+     //! true if doing both local/non-local NB work on GPU
+diff --git a/src/gromacs/nbnxm/nbnxm.h b/src/gromacs/nbnxm/nbnxm.h
+index b99bf66..0b19cf1 100644
+--- a/src/gromacs/nbnxm/nbnxm.h
++++ b/src/gromacs/nbnxm/nbnxm.h
+@@ -408,7 +408,7 @@ public:
+                                       const StepWorkload&                    stepWork,
+                                       t_nrnb*                                nrnb);
+ 
+-#if GMX_GPU && !GMX_GPU_CUDA
++#if GMX_GPU && !GMX_GPU_CUDA && !GMX_GPU_METAL
+     [[noreturn]]
+ #endif
+     //! Executes the non-bonded free-energy kernels, local + non-local, runs on the GPU
+diff --git a/src/gromacs/nbnxm/nbnxm_gpu.h b/src/gromacs/nbnxm/nbnxm_gpu.h
+index e00804a..6600f39 100644
+--- a/src/gromacs/nbnxm/nbnxm_gpu.h
++++ b/src/gromacs/nbnxm/nbnxm_gpu.h
+@@ -109,7 +109,7 @@ void gpu_launch_kernel(NbnxmGpu gmx_unused*           nb,
+ /*! \brief
+  * Launch asynchronously the nonbonded free energy calculations.
+  */
+-#if GMX_GPU && !GMX_GPU_CUDA
++#if GMX_GPU && !GMX_GPU_CUDA && !GMX_GPU_METAL
+ [[noreturn]]
+ #endif
+ GPU_FUNC_QUALIFIER void gpu_launch_free_energy_kernel(NbnxmGpu gmx_unused* nb,
+diff --git a/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp b/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
+index a930c28..c2942c1 100644
+--- a/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
++++ b/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
+@@ -1116,16 +1116,16 @@ void gpu_init_atomdata(NbnxmGpu* nb, const nbnxn_atomdata_t* nbat)
+                            bDoTime ? timers->atdat.fetchNextEvent() : nullptr);
+     }
+ 
+-#if GMX_GPU_CUDA
++#if GMX_GPU_CUDA || GMX_GPU_METAL
+     if (bFepGpuNonBonded)
+     {
+         nb->fephostdata->q4Host.resize(numAtoms * 4);
+         for (int k = 0; k < numAtoms; k++)
+         {
+-            nb->fephostdata->q4Host[4 * k]     = (float)nbat->params().qA[k];
+-            nb->fephostdata->q4Host[4 * k + 1] = (float)nbat->params().qB[k];
++            nb->fephostdata->q4Host[4 * k]     = static_cast<float>(nbat->params().qA[k]);
++            nb->fephostdata->q4Host[4 * k + 1] = static_cast<float>(nbat->params().qB[k]);
+         }
+-        static_assert(sizeof(atdat->q4[0]) == sizeof(Float4),
++        static_assert(sizeof(Float4) == 4 * sizeof(float),
+                       "Size of the q4 parameters element should be equal to the size of float4.");
+         copyToDeviceBuffer(&atdat->q4,
+                            reinterpret_cast<Float4*>(nb->fephostdata->q4Host.data()),
+@@ -1140,13 +1140,13 @@ void gpu_init_atomdata(NbnxmGpu* nb, const nbnxn_atomdata_t* nbat)
+             nb->fephostdata->ljComb4Host.resize(numAtoms * 4);
+             for (int k = 0; k < numAtoms; k++)
+             {
+-                nb->fephostdata->ljComb4Host[4 * k]     = (float)nbat->params().ljCombA[2 * k];
+-                nb->fephostdata->ljComb4Host[4 * k + 1] = (float)nbat->params().ljCombA[2 * k + 1];
+-                nb->fephostdata->ljComb4Host[4 * k + 2] = (float)nbat->params().ljCombB[2 * k];
+-                nb->fephostdata->ljComb4Host[4 * k + 3] = (float)nbat->params().ljCombB[2 * k + 1];
++                nb->fephostdata->ljComb4Host[4 * k]     = static_cast<float>(nbat->params().ljCombA[2 * k]);
++                nb->fephostdata->ljComb4Host[4 * k + 1] = static_cast<float>(nbat->params().ljCombA[2 * k + 1]);
++                nb->fephostdata->ljComb4Host[4 * k + 2] = static_cast<float>(nbat->params().ljCombB[2 * k]);
++                nb->fephostdata->ljComb4Host[4 * k + 3] = static_cast<float>(nbat->params().ljCombB[2 * k + 1]);
+             }
+             static_assert(
+-                    sizeof(atdat->ljComb4[0]) == sizeof(Float4),
++                    sizeof(Float4) == 4 * sizeof(float),
+                     "Size of the LJ4 parameters element should be equal to the size of float4.");
+             copyToDeviceBuffer(&atdat->ljComb4,
+                                reinterpret_cast<Float4*>(nb->fephostdata->ljComb4Host.data()),
+@@ -1164,7 +1164,7 @@ void gpu_init_atomdata(NbnxmGpu* nb, const nbnxn_atomdata_t* nbat)
+                 nb->fephostdata->atomTypes4Host[4 * k]     = nbat->params().typeA[k];
+                 nb->fephostdata->atomTypes4Host[4 * k + 1] = nbat->params().typeB[k];
+             }
+-            static_assert(sizeof(atdat->atomTypes4[0]) == sizeof(Int4),
++            static_assert(sizeof(Int4) == 4 * sizeof(int),
+                           "Size of the atomTypes4 parameters element should be equal to the size "
+                           "of Int4.");
+             copyToDeviceBuffer(&atdat->atomTypes4,

@@ -1,0 +1,54 @@
+From b647cac853c126f24fc91ed1c1dd7dd38bd4594b Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:42:07 +0530
+Subject: [PATCH 13/13] mdrun: allow -nbfe gpu with the Metal backend
+
+Set GpuConfigurationCapabilities::NonbondedFE for Metal and drop the
+[[noreturn]] markers of the free-energy GPU dispatch for it. Running
+free-energy kernels on the GPU stays opt-in (-nbfe gpu), as upstream.
+
+Two Metal-only restrictions are added to canUseGpusForNonbondedFe():
+the Metal kernels have no LJ-Ewald flavours, so LJ-PME is refused, and
+lambda is uploaded to the device once at setup, so a non-zero
+delta-lambda is refused rather than silently ignored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/capabilities.h          |  2 +-
+ src/gromacs/taskassignment/decidegpuusage.cpp | 10 +++++++++-
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/capabilities.h b/src/gromacs/gpu_utils/capabilities.h
+index 44b33a9..90ca1b0 100644
+--- a/src/gromacs/gpu_utils/capabilities.h
++++ b/src/gromacs/gpu_utils/capabilities.h
+@@ -57,7 +57,7 @@ struct GpuConfigurationCapabilities
+     //! Whether this configuration supports running NBNXM kernels on the device
+     static constexpr bool Nonbonded = GMX_GPU;
+     //! Whether this configuration supports running NB free energy kernels on the device
+-    static constexpr bool NonbondedFE = Nonbonded && GMX_GPU_CUDA;
++    static constexpr bool NonbondedFE = Nonbonded && (GMX_GPU_CUDA || GMX_GPU_METAL);
+     //! Whether this configuration supports running buffer operation kernels on the device
+     static constexpr bool BufferOps = GMX_GPU && !GMX_GPU_OPENCL;
+     //! Whether this configuration supports running PME kernels on the device
+diff --git a/src/gromacs/taskassignment/decidegpuusage.cpp b/src/gromacs/taskassignment/decidegpuusage.cpp
+index fe1aae0..9bc59b7 100644
+--- a/src/gromacs/taskassignment/decidegpuusage.cpp
++++ b/src/gromacs/taskassignment/decidegpuusage.cpp
+@@ -230,7 +230,15 @@ bool canUseGpusForNonbondedFe(const t_inputrec& ir, std::string* error)
+     errorReasons.startContext("Nonbonded free energy interactions on GPUs are not supported:");
+     errorReasons.appendIf(!GMX_GPU, "Non-GPU build of GROMACS.");
+     errorReasons.appendIf(!GpuConfigurationCapabilities::NonbondedFE,
+-                          "Only CUDA GPU backend supported.");
++                          "Only the CUDA and Metal GPU backends are supported.");
++#if GMX_GPU_METAL
++    // The Metal free-energy kernels have no LJ-Ewald flavours, and lambda is
++    // set on the device once at setup.
++    errorReasons.appendIf(ir.vdwtype == VanDerWaalsType::Pme,
++                          "LJ-PME is not supported with the Metal GPU backend.");
++    errorReasons.appendIf(ir.fepvals->delta_lambda != 0,
++                          "Changing lambda during the run is not supported with the Metal GPU backend.");
++#endif
+     if (ir.fepvals->softcoreFunction != SoftcoreType::Beutler)
+     {
+         errorReasons.append("Only Beutler softcore function supported.");
