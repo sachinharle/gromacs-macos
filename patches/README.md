@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 22)
+## Current series: the Metal GPU backend (phase 23)
 
 | Patch | Contents |
 |---|---|
@@ -44,6 +44,7 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0023` | `gpu_utils/`: every command buffer signals its own completion event; host waits spin on them before blocking (`GMX_METAL_SPIN_US`, default 5000) |
 | `0024` | `gpu_utils/`: waits from another queue wait for each earlier unfinished command buffer's completion event; markers commit no command buffer in multi-queue mode |
 | `0025` | `gpu_utils/`: GPU timings off by default on Metal, as with CUDA and SYCL (`GMX_ENABLE_GPU_TIMING` turns them on) |
+| `0026` | `gpu_utils/`: failed command buffers count as finished and are reported; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s) |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.

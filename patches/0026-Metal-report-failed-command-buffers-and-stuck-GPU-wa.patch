@@ -1,0 +1,192 @@
+From 415c90e112c6f05e4ca720f28eb0a7e9c8963cef Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:56:58 +0530
+Subject: [PATCH] Metal: report failed command buffers and stuck GPU waits
+
+Host waits spin on per-command-buffer completion events (phase 20),
+and waits from another queue wait for those events on the GPU (phase
+21). A command buffer that fails may not reach its signal, so a spin
+could wait for a signal that never comes, and a failed command buffer
+stayed at the front of the stream's in-flight list for good.
+
+A command buffer now counts as finished when it has signalled or when
+its status is completed or error, and an error is reported as before.
+
+Standalone tests on an M4 Pro found no way to make a command buffer
+fail: an out-of-bounds write and a purged buffer both completed without
+an error, and a kernel that never ends was not stopped within 120 s.
+So a GPU fault usually shows as a wait that never ends. Every host
+wait now gives up after GMX_METAL_WAIT_TIMEOUT_S seconds (default 60;
+0 waits for ever) and stops mdrun with an error that names the wait
+and the status of the command buffer it waited for. The blocking
+fallback after spinning now polls the status with short sleeps, since
+waitUntilCompleted cannot time out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gromacs/gpu_utils/metal_runtime.h  |  3 +
+ src/gromacs/gpu_utils/metal_runtime.mm | 95 +++++++++++++++++++++++---
+ 2 files changed, 90 insertions(+), 8 deletions(-)
+
+diff --git a/src/gromacs/gpu_utils/metal_runtime.h b/src/gromacs/gpu_utils/metal_runtime.h
+index 4071b5a..9e7bfdf 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.h
++++ b/src/gromacs/gpu_utils/metal_runtime.h
+@@ -27,6 +27,9 @@
+  *    another queue waits for the values of every unfinished command buffer
+  *    up to the marker, since command buffers on one queue overlap and Metal
+  *    documents a signal as coming only after its own command buffer's work.
++ *  - Host waits give up after GMX_METAL_WAIT_TIMEOUT_S seconds (default 60)
++ *    and stop mdrun with an error, because a GPU fault on Apple GPUs usually
++ *    shows as a kernel that never ends rather than as a failed command buffer.
+  *  - Buffers use shared storage (unified memory).
+  *  - Pinned host memory (pmalloc, which HostVector uses with
+  *    PinningPolicy::PinnedIfSupported) is page-aligned memory wrapped in a
+diff --git a/src/gromacs/gpu_utils/metal_runtime.mm b/src/gromacs/gpu_utils/metal_runtime.mm
+index 9178523..d97ff7d 100644
+--- a/src/gromacs/gpu_utils/metal_runtime.mm
++++ b/src/gromacs/gpu_utils/metal_runtime.mm
+@@ -27,6 +27,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++
++#include <unistd.h>
+ #include <map>
+ #include <string>
+ #include <thread>
+@@ -115,14 +117,14 @@ void checkCommandBuffer(id<MTLCommandBuffer> cb)
+  * the next work. So every command buffer also signals a completion value on a
+  * shared event at its end, which the host sees about 30 us sooner, and a host
+  * wait spins on those values for up to GMX_METAL_SPIN_US microseconds
+- * (default 5000; 0 turns spinning off) before blocking in waitUntilCompleted.
++ * (default 5000; 0 turns spinning off) before blocking.
+  *
+  * Command buffers on one queue can run at the same time and signal out of
+  * order: a later one's signal does not mean an earlier one is done. So each
+  * command buffer signals its own slot of a ring of events, and a wait spins
+  * until every command buffer up to the one it waits for has signalled.
+- * Completion status itself is in order, so waitUntilCompleted on that
+- * command buffer remains a full wait. */
++ * Completion status itself is in order, so waiting for that command buffer
++ * to complete remains a full wait. */
+ double spinSeconds()
+ {
+     static const double s_seconds = [] {
+@@ -132,9 +134,87 @@ void checkCommandBuffer(id<MTLCommandBuffer> cb)
+     return s_seconds;
+ }
+ 
++/* Waits that never end. On an M4 Pro, a kernel that never finishes is not
++ * stopped by the system (not within 120 s in a test), and an out-of-bounds
++ * write or a purged buffer does not fail the command buffer, so a GPU fault
++ * usually shows as a wait that never ends rather than as an error. Every host
++ * wait therefore gives up after GMX_METAL_WAIT_TIMEOUT_S seconds (default 60;
++ * 0 waits for ever) and stops mdrun with an error that says so. */
++double waitLimitSeconds()
++{
++    static const double s_seconds = [] {
++        const char* env = std::getenv("GMX_METAL_WAIT_TIMEOUT_S");
++        return env ? std::max(0.0, std::atof(env)) : 60.0;
++    }();
++    return s_seconds;
++}
++
++const char* statusName(MTLCommandBufferStatus status)
++{
++    switch (status)
++    {
++        case MTLCommandBufferStatusNotEnqueued: return "not enqueued";
++        case MTLCommandBufferStatusEnqueued: return "enqueued";
++        case MTLCommandBufferStatusCommitted: return "committed";
++        case MTLCommandBufferStatusScheduled: return "scheduled";
++        case MTLCommandBufferStatusCompleted: return "completed";
++        case MTLCommandBufferStatusError: return "error";
++        default: return "unknown";
++    }
++}
++
++[[noreturn]] void reportStuckWait(id<MTLCommandBuffer> cb, const char* label, double seconds)
++{
++    gmx_fatal(FARGS,
++              "A Metal GPU wait (%s) has not finished after %g s; the command buffer waited for "
++              "is %s. The GPU is probably stuck in a kernel, or waiting on another queue for "
++              "work that failed. Set GMX_METAL_WAIT_TIMEOUT_S to wait longer (0: no limit).",
++              label,
++              seconds,
++              cb ? statusName(cb.status) : "unknown");
++}
++
++/*! \brief Block until \p cb has completed or failed, for at most the wait limit since \p start.
++ *
++ * Polls with short sleeps, because waitUntilCompleted cannot time out. A
++ * command buffer that failed is reported. */
++void waitCompleted(id<MTLCommandBuffer> cb, const char* label, double start)
++{
++    const double limit = waitLimitSeconds();
++    if (limit == 0)
++    {
++        [cb waitUntilCompleted];
++    }
++    else
++    {
++        while (cb.status < MTLCommandBufferStatusCompleted)
++        {
++            if (hostTimeSeconds() - start > limit)
++            {
++                reportStuckWait(cb, label, limit);
++            }
++            usleep(20);
++        }
++    }
++    checkCommandBuffer(cb);
++}
++
++/*! \brief Whether \p f has finished: it signalled, or it completed or failed.
++ *
++ * Status is checked too because a command buffer that fails may not reach its
++ * signal; a failure is reported. */
+ bool signalled(Stream* stream, const InFlight& f)
+ {
+-    return stream->completionEvents[f.value % c_numCompletionEvents].signaledValue >= f.value;
++    if (stream->completionEvents[f.value % c_numCompletionEvents].signaledValue >= f.value)
++    {
++        return true;
++    }
++    if (f.commandBuffer.status >= MTLCommandBufferStatusCompleted)
++    {
++        checkCommandBuffer(f.commandBuffer);
++        return true;
++    }
++    return false;
+ }
+ 
+ //! Forget in-flight command buffers, oldest first, that have signalled. Caller holds the mutex.
+@@ -201,8 +281,7 @@ void waitUpToLocked(Stream* stream, uint64_t seq, id<MTLCommandBuffer> cb, const
+     }
+     if (blocked)
+     {
+-        // Also the path for a command buffer that failed before its signal.
+-        [cb waitUntilCompleted];
++        waitCompleted(cb, label, waitStart);
+     }
+     if (trace())
+     {
+@@ -320,7 +399,7 @@ int queryGpuCoreCount()
+             {
+                 if (r.waited)
+                 {
+-                    [r.waited waitUntilCompleted];
++                    waitCompleted(r.waited, "trace", hostTimeSeconds());
+                     r.gpuStart = r.waited.GPUEndTime;
+                 }
+                 std::fprintf(f,
+@@ -1225,7 +1304,7 @@ int pipelineMaxThreads(void* pipeline)
+         return 0.0;
+     }
+     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)timingEvent;
+-    [cb waitUntilCompleted];
++    waitCompleted(cb, "timing", hostTimeSeconds());
+     return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+ }
+ 
