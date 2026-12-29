@@ -38,6 +38,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 9 | Non-bonded kernel speed | `docs/` | **done, no code change**: profiled the cluster-pair kernel and tried eight changes; none was faster, so the kernel is unchanged (findings below) |
 | 10 | Reproducible non-bonded kernels | `nbnxm/`, `mdrun/`, `taskassignment/`, `scripts/` | **done**: `mdrun -reprod -nb gpu` gives bitwise-identical runs, 1.8–2.6× faster than `-reprod` with non-bonded on the CPU (patch `0015`) |
 | 11 | Reproducible PME | `ewald/`, `mdrun/`, `scripts/` | **done**: `-reprod` can run PME on the GPU too, 1.5–1.6× faster than phase 10's `-reprod` at 97k–102k atoms (patch `0016`) |
+| 12 | Reproducible bonded interactions and update | `listed_forces/`, `mdlib/`, `gpu_utils/`, `scripts/` | **done**: `-reprod` can run everything but free-energy pairs on the GPU, at 0.82–0.87× the float speed (patch `0017`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -958,7 +959,8 @@ kept PME on the CPU, and the CPU half of the step set the speed. Now
 Coulomb PME, and with `-pme gpu` or `-pmefft cpu` when asked. Bonded
 interactions, the update and the free-energy non-bonded kernels still add
 with float atomics, so they stay on the CPU, and asking for them on the GPU
-is still an error.
+is still an error. (Phase 12 moves bonded interactions and the update to the
+GPU too.)
 
 Of the PME kernels, two add with float atomics. Spreading adds each atom's
 charge to 64 grid points, and the solve kernel adds each threadgroup's
@@ -1027,3 +1029,114 @@ its 0.85× is uncertain.
 update and the bonded interactions, which `-reprod` keeps on the CPU. The
 update kernels and the bonded kernel would need the same treatment:
 fixed-point sums where they add forces or virial with atomics.
+
+## Phase 12 details
+
+Phase 12 finishes the reproducible mode of phases 10 and 11. The bonded
+kernel and the update kernels (leap-frog, LINCS, SETTLE) get order-independent
+sums, so `-reprod` can now run every Metal GPU task but one on the GPU. The
+exception is the free-energy non-bonded kernels: `-nbfe gpu -reprod` is an
+error, and perturbed pairs run on the CPU. With `-nb gpu -reprod`, the other
+tasks follow mdrun's usual defaults, so PME, bonded interactions and the
+update go to the GPU when the system allows it.
+
+**Bonded kernel.** Each thread computes one interaction and adds forces to
+its atoms with float atomics. It also adds to shift forces, through a
+compare-and-swap loop in threadgroup memory, and to the energy terms. With
+`-reprod`, all three are summed in fixed point. Each value is two 32-bit
+integers, a high word in units of 1 and a low word in units of 2⁻¹⁶ (kJ/mol/nm
+or kJ/mol). Shift forces and energies are summed per threadgroup in
+threadgroup memory first, then added to global memory once per threadgroup.
+So the low words would overflow only after 32,768 additions: 32,768
+interactions of one atom, or 32,768 threadgroups (8 million interactions).
+`bondedFixedToFloat` then adds the sums to the float force, shift-force and
+energy buffers and zeroes them. It runs in the same command buffer as the
+bonded kernel.
+
+The bonded kernel adds to the non-bonded force buffer. Both kernels now add
+their converted sums with plain float additions, so their order matters.
+Without domain decomposition, bonded work runs in the non-bonded local
+stream, and all Metal streams share one command queue (phase 5). So the GPU
+runs the two in the order the host queues them, which is the same every run.
+
+**LINCS.** One thread handles one constraint and adds its corrections to the
+positions and velocities of its two atoms with float atomics. Atoms shared
+by several constraints get several additions, in a different order each run.
+Constraints that share an atom are coupled. The host puts coupled
+constraints in one threadgroup, and lists them in each other's coupling
+lists. With `-reprod`, each constraint writes its two corrections to
+threadgroup memory. The constraint with the lowest index among those of an
+atom then sums all the corrections to that atom: its own first, then in the
+order of its coupling list. It adds the sum with a plain store. No atomics
+are needed, and the order is the same every run. This happens three times
+per step: the first correction, the rotational-lengthening iteration, and the
+velocity correction.
+
+**Virial.** LINCS and SETTLE sum the constraint virial over each threadgroup,
+then add it to six global values with atomics. With `-reprod`, each
+threadgroup writes its six sums to its own slot, and `reduceVirialSlots`
+adds the slots in a fixed order. Leap-frog, coordinate scaling and the force
+reduction have no atomics.
+
+**One switch.** Phases 10 and 11 had a setter for each module.
+`gmx::metal::setReproducible()` replaces them. mdrun calls it once, and all
+Metal kernels read it when they build their pipelines. Scratch buffers for the
+fixed-point sums and the virial slots are `metal::ScratchBuffer`s, which grow
+on demand. They are `thread_local`, since each thread-MPI rank launches from
+its own thread.
+
+**The default kernels are unchanged.** Function constants select the mode.
+With the mode off, the compiler drops the extra threadgroup arrays: LINCS
+uses 6.9 KB of threadgroup memory either way, and the bonded kernel 0.5 KB.
+With the mode on, they use 15.1 KB and 2.1 KB.
+
+**Reproducibility.** Solvated lysozyme, 300 steps with everything on the GPU
+(`-nb gpu -pme gpu -bonded gpu -update gpu`, LINCS on the protein, SETTLE on
+the water, V-rescale and C-rescale coupling). Three `-reprod` runs gave
+identical energy files and final coordinates. Three float runs gave three
+different results.
+
+**Validation.** `scripts/validate-metal.sh` adds a `-reprod` row under
+each bonded and update case:
+
+| Case | Bonded energy vs CPU (relative) | RMS relative force vs CPU | Identical |
+|---|---|---|---|
+| amber99sb-ildn | 3.2×10⁻⁶ (float: 3.2×10⁻⁶) | 9.5×10⁻⁷ | yes |
+| charmm27 | 2.5×10⁻⁶ | 8.6×10⁻⁷ | yes |
+| oplsaa | 1.7×10⁻⁶ (float: 1.7×10⁻⁶) | 9.6×10⁻⁷ | yes |
+
+| Case (20 steps) | Max dx vs `-update cpu` (nm) | RMS dv/v | dP (bar) | Identical |
+|---|---|---|---|---|
+| water, SETTLE, C-rescale | 1.7×10⁻⁵ | 6.8×10⁻⁵ | 0.15 | yes |
+| water, Parrinello-Rahman | 1.7×10⁻⁵ | 6.8×10⁻⁵ | 0.13 | yes |
+| lysozyme, LINCS | 1.0×10⁻⁵ | 5.5×10⁻⁵ | 0.19 | yes |
+
+These match the float GPU kernels in each case. A first version summed
+bonded energies per SIMD-group straight into global memory, in units of
+2⁻¹² kJ/mol. That gave errors of up to 1.2×10⁻⁵ against the CPU, so the
+energies now go through threadgroup memory first, in units of 2⁻¹⁶.
+The `-reprod` sections of phases 10 and 11 now pin `-update cpu`, as the
+float sections do. Otherwise their step-0 pressure would include the GPU
+constraint virial, which the update section checks. The 104 tests pass.
+
+**Speed** (ns/day; median of 3 interleaved runs of 2000 steps, `-ntomp 6`,
+`-notunepme`; M4 Pro). The machine was less loaded than during phase 11, so
+only figures within this table compare:
+
+| System | Float, all on GPU | `-reprod`, all on GPU | `-reprod`, update and bonded on CPU (phase 11) |
+|---|---|---|---|
+| 12k waters | 482.8 | 421.1 (0.87×) | 291.2 (0.60×) |
+| 97k waters | 110.7 | 90.9 (0.82×) | 74.7 (0.68×) |
+| Lysozyme, 102k atoms | 93.8 | 77.4 (0.82×) | 67.4 (0.72×) |
+
+Bitwise-reproducible runs now cost 13–18% against the default float kernels,
+down from 28–40% in phase 11's layout. Most of the cost is the fixed-point
+non-bonded kernel (phase 9: 13–17% kernel time). With everything on the GPU,
+the CPU no longer hides it.
+
+**Limits.** Results repeat on the same machine, binary and settings, and do
+not match other GPUs or the CPU bit for bit. With domain decomposition
+(`-ntmpi` > 1), the bonded kernel runs in the non-local stream. Its order
+against the non-bonded conversion is then still fixed by the single queue, but
+multi-rank runs have not been tested for reproducibility. Free-energy
+perturbed pairs stay on the CPU.
