@@ -53,6 +53,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 22 | Less host time per step | `gpu_utils/` | **done**: a profile showed the per-step GPU timing read blocking the main thread; GPU timings are now off by default, as with CUDA and SYCL (`GMX_ENABLE_GPU_TIMING=1` turns them on); 1.06–1.13× faster with update on the GPU (patch `0025`) |
 | 23 | Failed command buffers and stuck waits | `gpu_utils/` | **done**: a failed command buffer counts as finished and is reported, even if it never signals; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s), since a GPU fault on this Mac shows as a kernel that never ends; no slower (patch `0026`) |
 | 24 | Overlap the half-step kinetic energy | `mdrun/` | **done**: the GPU idled before PME spread because mdrun waited for the velocities and ran compute_globals between steps, every 5 steps with `tau-t = 0.1`; the step before each communication step now defers its kinetic energy until the next step's GPU work is launched, with bitwise-identical results; 1.07–1.19× faster with update on the GPU (patch `0027`) |
+| 25 | Long-run stability | `scripts/` | **done**: 1 ns of NVE and of NPT on the GPU and the CPU, and 10 ns of NPT on the GPU, for 12k waters and solvated lysozyme; the NPT averages agree within their errors, and the GPU's NVE drift is 0.4–0.7× the CPU's, set by the default pair-list buffer, not the GPU code (`scripts/long-runs.sh`, no patch) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -2115,3 +2116,90 @@ update on the GPU.
 `nstpcouple` set to 100 in the `.mdp` file, globals are communicated every
 100 steps and nearly all of it goes away (the 1.19× above was measured that
 way, before this change).
+
+## Phase 25 details
+
+**Goal.** Until now the longest GPU runs compared with the CPU were 4 ps.
+This phase checks that whole simulations stay right over nanoseconds: that
+energy is conserved without thermostat or barostat, and that the averages
+under NPT match the CPU path.
+
+**How.** `scripts/long-runs.sh` builds two systems from files in the GROMACS
+tree:
+
+- **water**: 12,165 atoms of SPC/E water (OPLS-AA), in a 5 nm box;
+- **lyso**: lysozyme with AMBER99SB-ILDN in TIP3P water, neutralized with
+  Cl⁻, in a dodecahedron: 4,682 atoms.
+
+For each one it minimizes, equilibrates for 100 ps under NPT on the GPU, and
+then starts every production run from that same state:
+
+- 1 ns of NVE, and 1 ns of NPT (V-rescale, τ_T = 0.1 ps; C-rescale,
+  τ_p = 2 ps), each run once with everything on the GPU and once with
+  everything on the CPU, in the same binary;
+- 10 ns of NPT on the GPU only.
+
+All runs use 2 fs steps, h-bond constraints, PME with 1.0 nm cut-offs,
+dispersion correction and the default pair-list buffer
+(`verlet-buffer-tolerance = 0.005`). The GPU and CPU runs are not expected to
+follow the same trajectory (MD is chaotic and the arithmetic differs), only
+to give the same statistics. "Error" below is `gmx energy`'s block-averaging
+estimate.
+
+**NPT, 1 ns** (with the 10 ns GPU run):
+
+| water | GPU | CPU | (GPU − CPU) / error | GPU, 10 ns |
+|---|---|---|---|---|
+| T (K) | 300.087 ± 0.061 | 300.008 ± 0.057 | +0.95 | 300.013 ± 0.014 |
+| P (bar) | 2.3 ± 6.8 | 0.3 ± 9.6 | +0.18 | 4.5 ± 1.7 |
+| Density (kg/m³) | 998.07 ± 0.26 | 998.06 ± 0.44 | +0.02 | 998.14 ± 0.09 |
+| Potential (kJ/mol) | −189,444 ± 11 | −189,445 ± 19 | +0.05 | −189,450 ± 6 |
+
+| lyso | GPU | CPU | (GPU − CPU) / error | GPU, 10 ns |
+|---|---|---|---|---|
+| T (K) | 299.953 ± 0.056 | 300.031 ± 0.14 | −0.52 | 299.995 ± 0.021 |
+| P (bar) | −9 ± 13 | −12 ± 9 | +0.16 | 1.1 ± 2.9 |
+| Density (kg/m³) | 996.70 ± 0.60 | 995.72 ± 0.69 | +1.07 | 997.03 ± 0.20 |
+| Potential (kJ/mol) | −62,583.9 ± 2.7 | −62,556.6 ± 12 | −2.22 | −62,574.9 ± 3.6 |
+
+Nine of the ten differences are within about one combined error. The
+lysozyme potential energy differs by 27 kJ/mol (0.04%, 2.2 errors); the 10 ns
+GPU average lies between the two 1 ns averages, 18 kJ/mol from the CPU's, so
+this looks like a short sample rather than a bias. Over the 10 ns the
+averages do not drift: water's temperature moves by 0.03 K and its density
+by 0.4 kg/m³ from start to end, lysozyme's by 0.13 K and 0.1 kg/m³.
+
+**NVE, 1 ns.** The conserved energy drift from the mdrun log, in kJ/mol/ps
+per atom, and the temperature at the start and the end:
+
+| | GPU drift | CPU drift | GPU T | CPU T |
+|---|---|---|---|---|
+| water | 1.68e-4 | 2.44e-4 | 299.3 → 307.2 K | 299.3 → 309.3 K |
+| lyso | 1.28e-4 | 3.60e-4 | 301.2 → 309.9 K | 301.2 → 318.4 K |
+
+Both paths heat up, and the GPU less than the CPU. The drift is within the
+budget the default buffer allows (`verlet-buffer-tolerance` is an energy
+error of 0.005 kJ/mol/ps per atom), and it comes from the buffer, not from
+the GPU code: 200 ps of NVE water from the same state gives
+
+| `verlet-buffer-tolerance` | rlist | GPU drift | CPU drift |
+|---|---|---|---|
+| 0.005 (default) | 1.000 nm | 1.02e-4 | 2.36e-4 |
+| 0.0005 | 1.035 nm | 4.85e-5 | 5.44e-5 |
+
+With the tighter buffer the two paths drift the same, and the GPU loses 3% of
+its speed. For NVE runs where the energy should stay put, set
+`verlet-buffer-tolerance` lower (or set `rlist` larger), as on any GROMACS
+build; with a thermostat the default is fine.
+
+**Speed** in these runs (6 OpenMP threads; the CPU runs shared the cores with
+another job, so the CPU numbers are low): water 526 ns/day on the GPU against
+108 on the CPU, lysozyme 602 against 164.
+
+**Tested.** `scripts/long-runs.sh` with `--ns 1 --long-ns 10` (about 2 hours
+10 minutes on the M4 Pro), and with `--ns 0.01` as a quick check. No code
+changed in this phase, so the tests and `validate-metal.sh` are as in
+phase 24.
+
+**Still open.** Runs longer than 10 ns, other kinds of system (membranes,
+free-energy runs with `-nbfe gpu`), and `-reprod` over long runs.
