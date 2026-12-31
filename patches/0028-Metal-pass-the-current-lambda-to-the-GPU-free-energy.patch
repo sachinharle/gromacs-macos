@@ -1,0 +1,97 @@
+From 472c10578f6ecaf8934835c26fbbe82bb5854c0b Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:19:18 +0530
+Subject: [PATCH] Metal: pass the current lambda to the GPU free-energy kernels
+
+The GPU non-bonded free-energy kernels read lambda from the host-side
+NBParamGpu, which was set once at setup. A run where lambda changes
+(delta-lambda, or AWH or replica exchange over lambda) kept computing the
+perturbed pairs at the initial lambda. The Metal backend refused
+-nbfe gpu with a non-zero delta-lambda for this reason, which made the
+regression tests nbnxn-free-energy and nbnxn-free-energy-vv fail with
+-nbfe gpu.
+
+Add gpu_set_fep_lambda() and call it from do_force before the local
+free-energy launch, with the lambda of the current step. Both launches
+of a step, local and non-local, then use it. Drop the Metal-only
+refusal.
+
+The regression tests nbnxn-free-energy and nbnxn-free-energy-vv now
+pass with -nbfe gpu, with and without -reprod; without the call they
+fail.
+---
+ src/gromacs/mdlib/sim_util.cpp                | 4 ++++
+ src/gromacs/nbnxm/gpu_data_mgmt.h             | 8 ++++++++
+ src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp     | 6 ++++++
+ src/gromacs/taskassignment/decidegpuusage.cpp | 5 +----
+ 4 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/src/gromacs/mdlib/sim_util.cpp b/src/gromacs/mdlib/sim_util.cpp
+index c9b4a71..19a9c3e 100644
+--- a/src/gromacs/mdlib/sim_util.cpp
++++ b/src/gromacs/mdlib/sim_util.cpp
+@@ -1838,6 +1838,10 @@ void do_force(FILE*                         fplog,
+         /* launch local nonbonded free energy work on GPU */
+         if (domainWork.haveGpuNonbondedFreeEnergyWork && stepWork.computeNonbondedForces)
+         {
++            // lambda can change during the run; the non-local launch below uses the same values
++            gpu_set_fep_lambda(nbv->gpuNbv(),
++                               lambda[static_cast<int>(FreeEnergyPerturbationCouplingType::Coul)],
++                               lambda[static_cast<int>(FreeEnergyPerturbationCouplingType::Vdw)]);
+             nbv->dispatchFreeEnergyGpuKernels(InteractionLocality::Local, simulationWork, stepWork);
+         }
+         wallcycle_sub_stop(wcycle, WallCycleSubCounter::LaunchGpuNonBonded);
+diff --git a/src/gromacs/nbnxm/gpu_data_mgmt.h b/src/gromacs/nbnxm/gpu_data_mgmt.h
+index fa33de4..1e866c4 100644
+--- a/src/gromacs/nbnxm/gpu_data_mgmt.h
++++ b/src/gromacs/nbnxm/gpu_data_mgmt.h
+@@ -84,6 +84,14 @@ void copy_gpu_fepparams(
+         const EnumerationArray<FreeEnergyPerturbationCouplingType, std::vector<double>> gmx_unused& all_lambda) GPU_FUNC_TERM;
+ 
+ 
++/*! \brief Set the lambda values the free-energy kernels use at the next launch.
++ *
++ * Kernel launches read lambda from the host-side parameters, so this takes
++ * effect at the next launch without a copy. Needed whenever lambda changes
++ * during the run (delta-lambda, AWH or replica exchange over lambda). */
++GPU_FUNC_QUALIFIER
++void gpu_set_fep_lambda(NbnxmGpu gmx_unused* nb, float gmx_unused lambdaCoul, float gmx_unused lambdaVdw) GPU_FUNC_TERM;
++
+ /** Initializes the data structures related to GPU nonbonded calculations. */
+ GPU_FUNC_QUALIFIER
+ NbnxmGpu* gpu_init(const DeviceStreamManager gmx_unused& deviceStreamManager,
+diff --git a/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp b/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
+index c2942c1..899ed10 100644
+--- a/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
++++ b/src/gromacs/nbnxm/nbnxm_gpu_data_mgmt.cpp
+@@ -604,6 +604,12 @@ void copy_gpu_fepparams(NbnxmGpu*   nb,
+     }
+ }
+ 
++void gpu_set_fep_lambda(NbnxmGpu* nb, const float lambdaCoul, const float lambdaVdw)
++{
++    nb->nbparam->lambdaCoul = lambdaCoul;
++    nb->nbparam->lambdaVdw  = lambdaVdw;
++}
++
+ NbnxmGpu* gpu_init(const DeviceStreamManager& deviceStreamManager,
+                    const interaction_const_t* ic,
+                    const PairlistParams&      listParams,
+diff --git a/src/gromacs/taskassignment/decidegpuusage.cpp b/src/gromacs/taskassignment/decidegpuusage.cpp
+index b875551..b06d461 100644
+--- a/src/gromacs/taskassignment/decidegpuusage.cpp
++++ b/src/gromacs/taskassignment/decidegpuusage.cpp
+@@ -236,12 +236,9 @@ bool canUseGpusForNonbondedFe(const t_inputrec& ir, std::string* error)
+     errorReasons.appendIf(!GpuConfigurationCapabilities::NonbondedFE,
+                           "Only the CUDA and Metal GPU backends are supported.");
+ #if GMX_GPU_METAL
+-    // The Metal free-energy kernels have no LJ-Ewald flavours, and lambda is
+-    // set on the device once at setup.
++    // The Metal free-energy kernels have no LJ-Ewald flavours.
+     errorReasons.appendIf(ir.vdwtype == VanDerWaalsType::Pme,
+                           "LJ-PME is not supported with the Metal GPU backend.");
+-    errorReasons.appendIf(ir.fepvals->delta_lambda != 0,
+-                          "Changing lambda during the run is not supported with the Metal GPU backend.");
+ #endif
+     if (ir.fepvals->softcoreFunction != SoftcoreType::Beutler)
+     {
