@@ -15,7 +15,7 @@ scripts/export-patches.sh         # write them back here
 To move to a new GROMACS release: check out the new tag in `gromacs/`,
 run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 
-## Current series: the Metal GPU backend (phase 26)
+## Current series: the Metal GPU backend (phase 27)
 
 | Patch | Contents |
 |---|---|
@@ -47,6 +47,7 @@ run `scripts/apply-patches.sh`, resolve conflicts, then export again.
 | `0026` | `gpu_utils/`: failed command buffers count as finished and are reported; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s) |
 | `0027` | `mdrun/`: with update on a Metal GPU, the step before a global communication step defers its half-step kinetic energy until the next step's GPU work is launched (`GMX_METAL_NO_DEFERRED_EKIN=1` turns it off) |
 | `0028` | `nbnxm/`, `mdlib/`, `taskassignment/`: the GPU free-energy kernels get the current λ before each step's launch (`gpu_set_fep_lambda()`), so `-nbfe gpu` works when λ changes during the run; drops the Metal refusal of a non-zero `delta-lambda` |
+| `0029` | `mdrun/`: with update on a Metal GPU, a plain global communication step with no signal raised also defers its `compute_globals` to the next step, and from 10,000 atoms up its velocity wait too (`GMX_METAL_NO_DEFERRED_GSTAT=1` turns it off, `GMX_METAL_GSTAT_LATE_WAIT=0/1` picks the wait) |
 
 The series applies to a clean v2026.4 checkout with `git am` and leaves no
 diff against the tree it was exported from. See `docs/metal-backend.md`.

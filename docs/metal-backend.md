@@ -55,6 +55,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 24 | Overlap the half-step kinetic energy | `mdrun/` | **done**: the GPU idled before PME spread because mdrun waited for the velocities and ran compute_globals between steps, every 5 steps with `tau-t = 0.1`; the step before each communication step now defers its kinetic energy until the next step's GPU work is launched, with bitwise-identical results; 1.07–1.19× faster with update on the GPU (patch `0027`) |
 | 25 | Long-run stability | `scripts/` | **done**: 1 ns of NVE and of NPT on the GPU and the CPU, and 10 ns of NPT on the GPU, for 12k waters and solvated lysozyme; the NPT averages agree within their errors, and the GPU's NVE drift is 0.4–0.7× the CPU's, set by the default pair-list buffer, not the GPU code (`scripts/long-runs.sh`, no patch) |
 | 26 | Regression tests | `nbnxm/`, `mdlib/`, `taskassignment/` | **done**: the `regressiontests-2026.4` package passes in five passes (default, `-nb gpu -reprod`, 4 ranks with a PME rank, `-nbfe gpu`, `-nbfe gpu -reprod`); the free-energy kernels now get the current λ each step, so `-nbfe gpu` works with a changing λ (`scripts/regressiontests.sh`, patch `0028`) |
+| 27 | Overlap the global communication step | `mdrun/` | **done**: a plain communication step with no signal raised now defers its `compute_globals` to just after the next step's `do_force()`, with bitwise-identical results; from 10,000 atoms up its velocity wait moves too; 1.085× for 12k waters, 1.047× for 34k, neutral (1.007×) for 4.7k-atom lysozyme (patch `0029`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -2114,7 +2115,7 @@ update on the GPU.
 - Patches 0001–0027 recreate the submodule exactly.
 
 **Still open.** The communication step still leaves the GPU idle for about
-145 µs, in one of every 5 steps with these settings. With `nsttcouple` and
+145 µs, in one of every 5 steps with these settings (phase 27 defers it too). With `nsttcouple` and
 `nstpcouple` set to 100 in the `.mdp` file, globals are communicated every
 100 steps and nearly all of it goes away (the 1.19× above was measured that
 way, before this change).
@@ -2276,3 +2277,80 @@ same parameters, but this build can't test CUDA.
 
 **Still open.** The tests of an MPI build, and the `extra/` and `tools/` sets,
 which GROMACS's own regression test target doesn't run either.
+
+## Phase 27 details
+
+**Goal.** Phase 24 left one gap: the global communication step itself. With
+update on the GPU, `τ_T = 0.1 ps` and `τ_p = 2 ps`, mdrun communicates
+globals every 5 steps. On that step it waited for the velocities and ran
+`compute_globals` between steps, so the GPU sat idle before the next step's
+force work, about 145 µs each time.
+
+**Why it can move.** On a plain communication step (no energies, no virial,
+no centre-of-mass removal, no pressure coupling, no replica exchange, not the
+last step, no search on the next step), `compute_globals` does two things:
+- It sums the kinetic energy and pressure. The first reader of these is the
+  next step's `update_tcouple()`, which runs after `do_force()`.
+- It reduces the stop, checkpoint and reset signals. These are raised in the
+  middle of a step (`setSignal()`), and a handler acts only on a signal that
+  a reduction has already set.
+
+So if no signal is raised on that step, the reduction finds nothing to
+reduce. Running the call just after the next step's `do_force()` then changes
+nothing that is read in between. If a signal is raised, the step runs as
+before, and signals take effect at the same step as before.
+
+**Change.** Patch `0029`, in `md.cpp`:
+- Extends phase 24's deferral to the communication step under those
+  conditions.
+- Keeps the flags of the deferred call, `CGLO_GSTAT` included, so it is the
+  same call, one step later.
+
+**Where to wait.** The deferral can also move the wait for the velocities
+into the next step, where the copy overlaps that step's force work. For
+small systems, that wait then queues behind the force work. Benchmarked in
+12 alternating pairs, with a busy machine:
+
+| Variant | lysozyme, 4.7k atoms | water, 12k atoms |
+|---|---|---|
+| wait in the next step | 0.966× (faster in 3 of 12) | 1.061× (11 of 12) |
+| wait at the end of the step, defer only the sum | 1.007× (10 of 12) | 1.015× (10 of 12) |
+
+A lysozyme trace shows why. The late commits before PME spread fall from
+720 to 146 as intended, yet the span per step stays at 295 µs: the idle time
+moves to GPU-side gaps before other kernels. At this size the host and the
+GPU mostly wait on each other; host waits take 44% of the span.
+
+So the wait moves to the next step only from 10,000 home atoms up.
+`GMX_METAL_GSTAT_LATE_WAIT=1` or `0` overrides that choice, and
+`GMX_METAL_NO_DEFERRED_GSTAT=1` turns off the whole phase 27 deferral. The
+threshold was tuned on this M4 Pro only. A GPU that is faster relative to
+its CPU would move it up, and a slower one down.
+
+**Speed.** Same binary, deferral on against `GMX_METAL_NO_DEFERRED_GSTAT=1`,
+10 alternating pairs of 10,000 steps (`-resethway -notunepme`, 6 threads,
+update on the GPU):
+
+| System | On (ns/day) | Off (ns/day) | Median ratio | On faster |
+|---|---|---|---|---|
+| lysozyme, 4.7k atoms | 594.7 | 590.4 | 1.007 | 6 of 10 |
+| water, 12k atoms | 545.6 | 503.4 | 1.085 | 10 of 10 |
+| water, 34k atoms | 252.4 | 242.1 | 1.047 | 10 of 10 |
+
+**Tested.**
+- Under `-reprod`, deferral on and off give bit-identical final coordinates
+  and energy files, with the wait forced to either place
+  (`GMX_METAL_GSTAT_LATE_WAIT=1` and `0`). The runs: water for 1000 steps;
+  water for 1003 steps, so the last step is not a communication step;
+  lysozyme for 1000 steps; and water with `-resetstep 503`, which raises a
+  reset signal. In the last one, both modes reset at step 503.
+- A 502-step run that writes a checkpoint, then its continuation to step
+  1000: the checkpoints match, and so do the continuation's coordinates and
+  energies.
+- The 104 GROMACS test binaries pass, `validate-metal.sh` passes in full,
+  and `scripts/regressiontests.sh` passes all six passes.
+- Patches 0001–0029 recreate the submodule exactly.
+
+**Still open.** A communication step with energies or pressure coupling
+still waits between steps. With `nstcalcenergy = 100` and `nstpcouple = 25`,
+that is 1 step in 25.
