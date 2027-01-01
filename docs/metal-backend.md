@@ -54,6 +54,7 @@ a **Metal** backend so `mdrun` can use the GPU in Apple Silicon Macs.
 | 23 | Failed command buffers and stuck waits | `gpu_utils/` | **done**: a failed command buffer counts as finished and is reported, even if it never signals; host waits stop mdrun with an error after `GMX_METAL_WAIT_TIMEOUT_S` (default 60 s), since a GPU fault on this Mac shows as a kernel that never ends; no slower (patch `0026`) |
 | 24 | Overlap the half-step kinetic energy | `mdrun/` | **done**: the GPU idled before PME spread because mdrun waited for the velocities and ran compute_globals between steps, every 5 steps with `tau-t = 0.1`; the step before each communication step now defers its kinetic energy until the next step's GPU work is launched, with bitwise-identical results; 1.07–1.19× faster with update on the GPU (patch `0027`) |
 | 25 | Long-run stability | `scripts/` | **done**: 1 ns of NVE and of NPT on the GPU and the CPU, and 10 ns of NPT on the GPU, for 12k waters and solvated lysozyme; the NPT averages agree within their errors, and the GPU's NVE drift is 0.4–0.7× the CPU's, set by the default pair-list buffer, not the GPU code (`scripts/long-runs.sh`, no patch) |
+| 26 | Regression tests | `nbnxm/`, `mdlib/`, `taskassignment/` | **done**: the `regressiontests-2026.4` package passes in five passes (default, `-nb gpu -reprod`, 4 ranks with a PME rank, `-nbfe gpu`, `-nbfe gpu -reprod`); the free-energy kernels now get the current λ each step, so `-nbfe gpu` works with a changing λ (`scripts/regressiontests.sh`, patch `0028`) |
 
 Each phase is validated against the CPU SIMD path in the same build.
 From phase 2 on, `scripts/validate-metal.sh` does this inside `mdrun`.
@@ -62,8 +63,8 @@ patch series: `mdlib-test` (1042), `listed_forces-test` (132),
 `ewald-test` (468), `fft-test` (17), `nbnxm-test` (189) and `gpu_utils-test`
 (88). The leap-frog, LINCS, SETTLE, PME and FFT tests include runs on the
 GPU. Phase 6 runs the whole unit and integration test suite on the Metal
-build (see below). The regression tests (the separate `regressiontests`
-package) have not been run against it yet.
+build (see below). Phase 26 runs the regression tests (the separate
+`regressiontests` package) against it.
 
 ## Phase 0 details
 
@@ -599,8 +600,8 @@ than 833.)
 | GPU-aware MPI or separate PME ranks not available in a thread-MPI build | 92 |
 | Listed-forces types that grompp does not convert | 40 |
 
-Not run yet: the regression tests (the separate `regressiontests-2026.4`
-package from ftp.gromacs.org), and the tests of an MPI build.
+Not run yet: the tests of an MPI build. (Phase 26 runs the regression
+tests, the separate `regressiontests-2026.4` package.)
 
 **CI.** (Later, the three CI jobs became steps of one job, "macOS (Apple
 Silicon)": with three jobs, GitHub's short supply of macOS arm64 runners
@@ -650,7 +651,8 @@ enables it for Metal. `0013` sets the `NonbondedFE` capability and adds two
 Metal-only refusals to the `-nbfe gpu` check:
 - **LJ-PME**: the kernels have no LJ-Ewald flavours.
 - **A non-zero `delta-lambda`**: λ goes to the device once at setup, so a
-  changing λ would otherwise be ignored without warning.
+  changing λ would otherwise be ignored without warning. (Phase 26 passes
+  the current λ at each step and drops this refusal.)
 
 Upstream's other limits stay: Beutler soft-core only, no expanded
 ensemble.
@@ -1251,7 +1253,7 @@ adds GPU time, 6% here. This is why `-nbfe auto` keeps them on the CPU.
 **Limits.** As in phase 12: results repeat on the same machine, binary and
 settings; they do not match other GPUs or the CPU bit for bit; multi-rank runs
 are untested. The kernels' own limits from phase 7 stay: no LJ-PME, Beutler
-soft-core only, no changing λ (`delta-lambda`).
+soft-core only (and, until phase 26, no changing λ).
 
 ## Phase 14 details
 
@@ -2203,3 +2205,74 @@ phase 24.
 
 **Still open.** Runs longer than 10 ns, other kinds of system (membranes,
 free-energy runs with `-nbfe gpu`), and `-reprod` over long runs.
+
+## Phase 26 details
+
+**Goal.** Run the GROMACS regression tests against the Metal build. They are
+the separate `regressiontests-2026.4` package (16.6 MB from
+ftp.gromacs.org, MD5 `7098c9e5…`, the sum `cmake/gmxVersionInfo.cmake`
+records). Each test runs grompp and mdrun on an input of its own and compares
+energies, forces and the final state with reference values. This build uses
+`complex/` (42 tests) and `essentialdynamics/` (7), the two sets GROMACS's own
+`REGRESSIONTEST_PATH` runs.
+
+`gmxtest.pl` runs each test with mdrun's own choices. When the log shows a
+task on the GPU (non-bonded, PME or update), it runs the test again with that
+task on the CPU and checks that run too. So one pass checks both paths, and
+its count of tests is more than 42.
+
+**Passes.** `scripts/regressiontests.sh` runs five:
+
+| Pass | mdrun options | Result | Tests on the GPU |
+|---|---|---|---|
+| default | mdrun's choices | 113 of 113 `complex`, 7 of 7 `essentialdynamics` | 36 of 42; 7 of 7 |
+| reprod | `-nb gpu -reprod` | 71 of 71 | 36 |
+| ranks4 | `-nt 4 -npme 1` | 99 of 99 | 36 |
+| fep | `-nbfe gpu` on the free-energy tests | 3 of 3 | 2 |
+| fep-reprod | `-nb gpu -nbfe gpu -reprod` on them | 3 of 3 | 2 |
+
+The whole run takes about a minute on the M4 Pro.
+
+**What runs where.** In the default pass 36 tests run non-bonded on the GPU,
+17 PME and 26 the update. Six tests are marked `no-nb-gpu-support` by
+GROMACS and run on the CPU: `acetonitrilRF`, `argon`, `cbt`, `dec+water`,
+`nbnxn-energy-groups` and `reb`. The reprod pass leaves them out, since
+`gmxtest.pl` gives them `-nb cpu` and that would clash with `-nb gpu`. Every
+task that stays on the CPU in a GPU test does so for a reason that holds for
+every GPU backend:
+- PME: LJ-PME (`nbnxn-ljpme-*`), `pme-order` 5 and 6, and several ranks
+  with no separate PME rank (`dd121`, `nbnxn_vsite`);
+- update: virtual sites (`tip4p`, `tip4pflex`, `nbnxn_vsite`, `sw`), shells
+  (`sw`), Nose-Hoover (`nbnxn-ljpme-LB*`), `md-vv`, constraint pulling,
+  orientation restraints, and domain decomposition with constraints that
+  cross update groups (`dd121`).
+
+`-reprod` alone keeps non-bonded on the CPU, since the order-independent
+Metal kernels are used only when `-nb gpu` asks for them (phase 10). That is
+why the reprod pass passes `-nb gpu`.
+
+**The one failure, and the fix.** With `-nbfe gpu`, `nbnxn-free-energy` and
+`nbnxn-free-energy-vv` stopped at setup: "Changing lambda during the run is
+not supported with the Metal GPU backend". Both use `delta-lambda = 0.05`.
+Phase 7 added that refusal because λ goes to the GPU once, at setup.
+
+The free-energy launch reads λ from the host-side `NBParamGpu` at each
+launch, so no copy is needed, only the right value. Patch `0028` adds
+`gpu_set_fep_lambda()`, which `do_force` calls before the local free-energy
+launch with the current step's λ. Both launches of a step, local and
+non-local, then use it. This also covers λ that changes through AWH or
+replica exchange, which the refusal did not catch. The refusal is gone.
+
+The code is backend-neutral. CUDA had the same problem, since it reads the
+same parameters, but this build can't test CUDA.
+
+**Tested.**
+- All five passes, as in the table.
+- The fix is what makes the free-energy tests pass. With the
+  `gpu_set_fep_lambda()` body emptied, both passes fail, 3 of 3.
+- The 104 GROMACS test binaries pass.
+- `validate-metal.sh` passes in full (14 cases identical).
+- Patches 0001–0028 recreate the submodule exactly.
+
+**Still open.** The tests of an MPI build, and the `extra/` and `tools/` sets,
+which GROMACS's own regression test target doesn't run either.
