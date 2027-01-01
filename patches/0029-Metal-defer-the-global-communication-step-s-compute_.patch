@@ -1,0 +1,158 @@
+From 2d3ebad6867ca6424510a4e3df8290662deedf4b Mon Sep 17 00:00:00 2001
+From: sachinharle <238786218+sachinharle@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 14:55:22 +0530
+Subject: [PATCH] Metal: defer the global communication step's compute_globals
+ too
+
+Phase 24 deferred the half-step kinetic energy of the step before a
+global communication step until the next step's GPU work was launched.
+The communication step itself still waited for the velocities and ran
+compute_globals between steps, which left the GPU idle before the next
+step's force work, once every nstglobalcomm steps.
+
+Defer that call the same way when the step needs nothing else from it
+(no energies, virial, centre-of-mass removal, pressure coupling, replica
+exchange, last step, or search on the next step) and no stop,
+checkpoint or reset signal is waiting to be reduced. With no local
+signal, the reduction changes nothing that is read before the next
+step's do_force(), so results are bitwise the same and signals take
+effect at the same step.
+
+From 10,000 home atoms up, the wait for the velocities moves to the
+next step too, so the copy overlaps the next step's force work. Below
+that the wait queues behind that force work and is slower, so small
+systems still wait at the end of the step and defer only the summing.
+GMX_METAL_GSTAT_LATE_WAIT=1 or 0 overrides the choice, and
+GMX_METAL_NO_DEFERRED_GSTAT=1 turns the deferral off.
+
+On an M4 Pro, with update on the GPU, tau-t = 0.1 ps and tau-p = 2 ps
+(a communication step every 5 steps): 1.085x for 12k-atom water,
+1.047x for 34k, and 1.007x for 4.7k-atom lysozyme.
+---
+ src/gromacs/mdrun/md.cpp | 62 +++++++++++++++++++++++++++++++---------
+ 1 file changed, 49 insertions(+), 13 deletions(-)
+
+diff --git a/src/gromacs/mdrun/md.cpp b/src/gromacs/mdrun/md.cpp
+index 060b6f5..2bf9988 100644
+--- a/src/gromacs/mdrun/md.cpp
++++ b/src/gromacs/mdrun/md.cpp
+@@ -46,6 +46,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -876,6 +877,13 @@ void gmx::LegacySimulator::do_md()
+      * cases where nothing else can read or change the velocities on the host,
+      * the kinetic energy or the atom order in between (see the conditions at
+      * the end of the step). GMX_METAL_NO_DEFERRED_EKIN=1 turns it off.
++     *
++     * The global communication step itself is deferred the same way when it
++     * only sums the kinetic energy and pressure for the next step and no
++     * stop, checkpoint or reset signal has been raised: with no local signal
++     * to reduce, its compute_globals call changes nothing that is read before
++     * the next step's do_force(). GMX_METAL_NO_DEFERRED_GSTAT=1 turns off only
++     * this part.
+      */
+ #if GMX_GPU_METAL
+     const bool allowDeferredHalfStepEkin =
+@@ -886,8 +894,24 @@ void gmx::LegacySimulator::do_md()
+ #else
+     const bool allowDeferredHalfStepEkin = false;
+ #endif
+-    // The step whose half-step kinetic energy is still to be computed, if any.
++    const bool allowDeferredGlobalCommunication =
++            allowDeferredHalfStepEkin && std::getenv("GMX_METAL_NO_DEFERRED_GSTAT") == nullptr;
++    /* A deferred communication step can also leave its wait for the velocities
++     * to the next step. That lets the copy overlap the next step's force work,
++     * which is faster for larger systems (1.06x for 12k atoms on an M4 Pro);
++     * for small ones the wait then queues behind that force work and is slower
++     * (0.97x for 4.7k atoms). So below 10,000 atoms the communication step
++     * still waits for the velocities and defers only the summing.
++     * GMX_METAL_GSTAT_LATE_WAIT=1 or 0 overrides the choice. */
++    const char* lateWaitEnv                 = std::getenv("GMX_METAL_GSTAT_LATE_WAIT");
++    const bool  lateGlobalCommunicationWait = lateWaitEnv != nullptr
++                                                     ? std::strcmp(lateWaitEnv, "0") != 0
++                                                     : md->homenr >= 10000;
++    // The step whose compute_globals call is still to be made, if any, its
++    // flags, and whether its velocities still have to be waited for.
+     std::optional<int64_t> deferredHalfStepEkinStep;
++    int                    deferredHalfStepEkinFlags     = 0;
++    bool                   deferredHalfStepEkinNeedsWait = true;
+ 
+     /* and stop now if we should */
+     bLastStep = (bLastStep || (ir->nsteps >= 0 && step_rel > ir->nsteps));
+@@ -1307,10 +1331,13 @@ void gmx::LegacySimulator::do_md()
+ 
+             if (deferredHalfStepEkinStep.has_value())
+             {
+-                // The GPU now has this step's force work; compute the previous
+-                // step's half-step kinetic energy, with the same flags as the
+-                // end of that step would have used.
+-                stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
++                // The GPU now has this step's force work; make the previous
++                // step's compute_globals call, with the flags the end of that
++                // step would have used.
++                if (deferredHalfStepEkinNeedsWait)
++                {
++                    stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
++                }
+                 SimulationSignaller signaller(&signals, cr_, ms_, false, true);
+                 compute_globals(gstat,
+                                 cr_->commMyGroup,
+@@ -1332,7 +1359,7 @@ void gmx::LegacySimulator::do_md()
+                                 &signaller,
+                                 lastbox,
+                                 &bSumEkinhOld,
+-                                CGLO_TEMPERATURE | CGLO_PRESSURE | CGLO_CONSTRAINT,
++                                deferredHalfStepEkinFlags,
+                                 *deferredHalfStepEkinStep,
+                                 &observablesReducer);
+                 deferredHalfStepEkinStep.reset();
+@@ -1814,12 +1841,18 @@ void gmx::LegacySimulator::do_md()
+             // and when algorithms require it.
+             const bool doInterSimSignal = (simulationsShareState && do_per_step(step, nstSignalComm));
+ 
+-            // Defer the half-step kinetic energy to the next step (see
+-            // allowDeferredHalfStepEkin) only when this step needs nothing
+-            // else from compute_globals and the next step is a plain step:
+-            // no search (which copies the velocities again), no last step.
++            // Defer the half-step kinetic energy, or a global communication
++            // step, to the next step (see allowDeferredHalfStepEkin) only when
++            // this step needs nothing else from compute_globals, no signal is
++            // waiting to be reduced, and the next step is a plain step: no
++            // search (which copies the velocities again), no last step.
++            const bool signalRaised = std::any_of(
++                    signals.begin(), signals.end(), [](const SimulationSignal& s) { return s.sig != 0; });
+             const bool deferHalfStepEkin =
+-                    allowDeferredHalfStepEkin && needHalfStepKineticEnergy && !bGStat && !bCalcEner
++                    allowDeferredHalfStepEkin
++                    && ((needHalfStepKineticEnergy && !bGStat)
++                        || (bGStat && allowDeferredGlobalCommunication && !signalRaised))
++                    && !bCalcEner
+                     && !bCalcVir && !bStopCM && !doInterSimSignal && !bDoReplEx && !bLastStep
+                     && !doParrinelloRahman
+                     && !(ir->pressureCouplingOptions.epc != PressureCoupling::No
+@@ -1847,7 +1880,7 @@ void gmx::LegacySimulator::do_md()
+                 if (bGStat || needHalfStepKineticEnergy || bDoReplEx)
+                 {
+                     stateGpu->copyVelocitiesFromGpu(state_->v, AtomLocality::Local);
+-                    if (!deferHalfStepEkin)
++                    if (!deferHalfStepEkin || (bGStat && !lateGlobalCommunicationWait))
+                     {
+                         stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
+                     }
+@@ -1856,7 +1889,10 @@ void gmx::LegacySimulator::do_md()
+ 
+             if (deferHalfStepEkin)
+             {
+-                deferredHalfStepEkinStep = step;
++                deferredHalfStepEkinStep      = step;
++                deferredHalfStepEkinFlags     = (bGStat ? CGLO_GSTAT : 0) | CGLO_TEMPERATURE
++                                            | CGLO_PRESSURE | CGLO_CONSTRAINT;
++                deferredHalfStepEkinNeedsWait = !bGStat || lateGlobalCommunicationWait;
+             }
+             else if (bGStat || needHalfStepKineticEnergy || doInterSimSignal)
+             {
